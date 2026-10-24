@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+## 1.0.0 - 2026-10-24
+
+### Added
+
+- Added end-to-end Non-Steam game support, including title-based HDR metadata resolution, persistent caching, detail and library mini badges, per-game overrides, automatic launch switching, and HDR state restoration.
+
+### Fixed
+
+- Added conservative Unicode separator normalization and an exact alias for the Non-Steam title `The Witcher 3: Wild Hunt – Remastered`, resolving dash and typographic-space variants to the unambiguous `The Witcher 3: Wild Hunt` PCGamingWiki page without applying generic edition-name stripping. Previously cached negative Non-Steam matches are rechecked once under the corrected matching rules.
+- Restored automatic HDR switching with current Steam UI builds by safely locating the uniquely identifiable client-setting setter when Steam changes internal Webpack module IDs.
+- Eliminated mini-badge navigation stutter in large virtualized library views by avoiding repeated badge DOM rebuilds, synchronous layout reads, redundant full scans, and AppStore lookups for regular cached games while retaining complete Steam and Non-Steam badge support.
+
 ## 0.4.21 - 2026-10-04
 
 ### Fixed

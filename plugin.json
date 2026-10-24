@@ -10,6 +10,6 @@
       "library",
       "automation"
     ],
-    "description": "Automatically switches HDR for Steam games using PCGamingWiki and Steam HDR Curator data, with HDR status badges directly in the Steam library."
+    "description": "Automatically switches HDR for Steam and Non-Steam games using PCGamingWiki and Steam HDR Curator data, with HDR status badges directly in the Steam library."
   }
 }

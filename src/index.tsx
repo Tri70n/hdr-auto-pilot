@@ -41,6 +41,8 @@ type HdrInfo = {
   game: string;
   page: string;
   hdr: string;
+  non_steam?: boolean;
+  lookup_title?: string;
   source?: string;
   source_detail?: string;
   cached: boolean;
@@ -60,14 +62,14 @@ type PluginSettings = {
 
 const getHdrInfo =
   callable<
-    [appid: string],
+    [appid: string, gameName?: string],
     HdrInfo
   >("get_hdr_info");
 
 
 const getCachedHdrInfo =
   callable<
-    [appid: string],
+    [appid: string, gameName?: string],
     HdrInfo | null
   >("get_cached_hdr_info");
 
@@ -188,6 +190,99 @@ function getSteamWebpackRequire(): any | null {
 }
 
 
+function getSteamSettingSetter(
+  req: any
+): ((setting: string, value: boolean) => any) | null {
+  /*
+   * Keep the previously verified Steam UI path when it is
+   * still present, but do not assume that its numeric module
+   * ID survives Steam client updates.
+   */
+  if (
+    Object.prototype.hasOwnProperty.call(
+      req?.m ?? {},
+      "33867"
+    )
+  ) {
+    try {
+      const legacy = req("33867");
+
+      if (typeof legacy?.qt === "function") {
+        return legacy.qt;
+      }
+    } catch {}
+  }
+
+  const factories = req?.m;
+
+  if (!factories) {
+    return null;
+  }
+
+  const moduleIds = Object.entries(
+    factories
+  )
+    .filter(([, factory]) => {
+      let source = "";
+
+      try {
+        source = String(factory);
+      } catch {
+        return false;
+      }
+
+      return (
+        source.includes(
+          "SteamClient.Settings.SetSetting"
+        ) &&
+        source.includes("clientSettings")
+      );
+    })
+    .map(([moduleId]) => moduleId);
+
+  if (moduleIds.length !== 1) {
+    return null;
+  }
+
+  let module: any;
+
+  try {
+    module = req(moduleIds[0]);
+  } catch {
+    return null;
+  }
+
+  const setters = Object.values(module ?? {})
+    .filter((value): value is (
+      setting: string,
+      enabled: boolean
+    ) => any => {
+      if (
+        typeof value !== "function" ||
+        value.length !== 2
+      ) {
+        return false;
+      }
+
+      try {
+        return String(value).includes(
+          "SteamClient.Settings.SetSetting"
+        );
+      } catch {
+        return false;
+      }
+    });
+
+  return setters.length === 1
+    ? setters[0]
+    : null;
+}
+
+
+let steamSettingSetter:
+  ((setting: string, value: boolean) => any) | null = null;
+
+
 let runtimeAutoHdrEnabled = false;
 
 let savedAutoHdrEnabled = false;
@@ -211,6 +306,310 @@ let runtimeMiniBadgesHomeEnabled = true;
 
 let runtimeHdrOverrideAppIds =
   new Set<string>();
+
+
+const NON_STEAM_APP_TYPE = 1073741824;
+const NON_STEAM_GAME_ID_MARKER = 0x02000000n;
+const UINT32_MASK = 0xffffffffn;
+
+type SteamAppIdentity = {
+  appid: string;
+  gameName: string;
+  nonSteam: boolean;
+};
+
+const nonSteamGameNames =
+  new Map<string, string>();
+
+
+function getSteamAppOverview(
+  appid: string
+): any | null {
+  const numericId = Number(appid);
+  const appStore = (window as any).appStore;
+
+  if (
+    !Number.isInteger(numericId) ||
+    numericId <= 0 ||
+    !appStore
+  ) {
+    return null;
+  }
+
+  try {
+    const direct =
+      appStore.GetAppOverviewByAppID
+        ?.(numericId);
+
+    if (direct) {
+      return direct;
+    }
+  } catch {}
+
+  return (
+    Array.isArray(appStore.allApps)
+      ? appStore.allApps.find(
+          (app: any) =>
+            Number(app?.appid) === numericId
+        )
+      : null
+  ) ?? null;
+}
+
+
+function isNonSteamOverview(
+  overview: any
+): boolean {
+  return (
+    overview?.app_type ===
+      NON_STEAM_APP_TYPE &&
+    Number.isInteger(overview?.appid) &&
+    overview.appid > 0
+  );
+}
+
+
+function rememberNonSteamOverview(
+  overview: any
+): string {
+  if (!isNonSteamOverview(overview)) {
+    return "";
+  }
+
+  const title = String(
+    overview.display_name ?? ""
+  ).trim();
+
+  if (title) {
+    const appid = String(overview.appid);
+    const previous =
+      nonSteamGameNames.get(appid);
+
+    nonSteamGameNames.set(
+      appid,
+      title
+    );
+
+    if (
+      previous &&
+      previous !== title
+    ) {
+      pcgwLaunchCache.delete(appid);
+      hdrMiniBadgeCompletedIds.delete(appid);
+      removeHdrMiniBadgesForApp(appid);
+
+      if (
+        hdrMiniBadgeTargetIds.has(appid) &&
+        !hdrMiniBadgeQueuedIds.has(appid)
+      ) {
+        queueHdrMiniBadgeApp(appid);
+      }
+    }
+  }
+
+  return title;
+}
+
+
+function identityFromOverview(
+  overview: any
+): SteamAppIdentity | null {
+  if (
+    !overview ||
+    !Number.isInteger(overview.appid) ||
+    overview.appid <= 0
+  ) {
+    return null;
+  }
+
+  const nonSteam =
+    isNonSteamOverview(overview);
+
+  const appid = String(overview.appid);
+
+  return {
+    appid,
+    gameName: nonSteam
+      ? rememberNonSteamOverview(overview)
+      : "",
+    nonSteam,
+  };
+}
+
+
+function resolveSteamLaunchIdentity(
+  gameId: string
+): SteamAppIdentity | null {
+  let numericGameId: bigint;
+
+  try {
+    numericGameId = BigInt(gameId);
+  } catch {
+    return null;
+  }
+
+  if (numericGameId <= 0n) {
+    return null;
+  }
+
+  if (numericGameId > UINT32_MASK) {
+    const marker =
+      numericGameId & UINT32_MASK;
+    const shortcutAppId =
+      numericGameId >> 32n;
+
+    if (
+      marker !== NON_STEAM_GAME_ID_MARKER ||
+      shortcutAppId <= 0n ||
+      shortcutAppId > UINT32_MASK
+    ) {
+      return null;
+    }
+
+    const overview =
+      getSteamAppOverview(
+        shortcutAppId.toString()
+      );
+
+    if (!isNonSteamOverview(overview)) {
+      return null;
+    }
+
+    try {
+      if (
+        overview.m_gameid !== undefined &&
+        BigInt(
+          typeof overview.m_gameid === "number"
+            ? overview.m_gameid
+            : String(overview.m_gameid)
+        ) !==
+          numericGameId
+      ) {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+
+    const identity =
+      identityFromOverview(overview);
+
+    return identity?.gameName
+      ? identity
+      : null;
+  }
+
+  const appid = numericGameId.toString();
+  const overview =
+    getSteamAppOverview(appid);
+  const identity =
+    identityFromOverview(overview);
+
+  if (identity?.nonSteam) {
+    return identity.gameName
+      ? identity
+      : null;
+  }
+
+  if (identity) {
+    return identity;
+  }
+
+  // Preserve the established regular-Steam fallback when
+  // Steam's AppStore has not populated the overview yet.
+  return {
+    appid,
+    gameName: "",
+    nonSteam: false,
+  };
+}
+
+
+function getNonSteamGameName(
+  appid: string
+): string {
+  const overview =
+    getSteamAppOverview(appid);
+
+  if (isNonSteamOverview(overview)) {
+    return rememberNonSteamOverview(overview);
+  }
+
+  if (overview) {
+    return "";
+  }
+
+  return nonSteamGameNames.get(appid) ?? "";
+}
+
+
+async function getHdrInfoForApp(
+  appid: string,
+  knownGameName = "",
+  knownNonSteam = false
+): Promise<HdrInfo> {
+  const overview =
+    getSteamAppOverview(appid);
+  const gameName =
+    knownGameName.trim() ||
+    getNonSteamGameName(appid);
+  const nonSteam =
+    knownNonSteam ||
+    !!gameName ||
+    isNonSteamOverview(overview);
+
+  if (
+    !gameName &&
+    (
+      nonSteam ||
+      (
+        !overview &&
+        Number(appid) >= 0x80000000
+      )
+    )
+  ) {
+    throw new Error(
+      "Non-Steam title unavailable"
+    );
+  }
+
+  return await (gameName
+    ? getHdrInfo(appid, gameName)
+    : getHdrInfo(appid));
+}
+
+
+function getFrontendHdrInfoForApp(
+  appid: string,
+  knownGameName = ""
+): HdrInfo | undefined {
+  const info =
+    pcgwLaunchCache.get(appid);
+  const gameName = knownGameName.trim();
+
+  if (
+    !gameName &&
+    info?.non_steam !== true
+  ) {
+    return info;
+  }
+
+  const nonSteamTitle =
+    gameName ||
+    nonSteamGameNames.get(appid) ||
+    getNonSteamGameName(appid);
+
+  if (!nonSteamTitle) {
+    return undefined;
+  }
+
+  return (
+    info?.non_steam === true &&
+    info.lookup_title === nonSteamTitle
+  )
+    ? info
+    : undefined;
+}
 
 
 type HdrRestoreContext = {
@@ -305,19 +704,21 @@ function setSteamHdrPluginLevel(
     );
   }
 
-  const module =
-    req("33867");
+  const setter =
+    steamSettingSetter ??
+    getSteamSettingSetter(req);
 
   if (
-    !module ||
-    typeof module.qt !== "function"
+    !setter
   ) {
     return Promise.reject(
       new Error(
-        "Steam settings qt setter unavailable"
+        "Steam client-setting setter unavailable"
       )
     );
   }
+
+  steamSettingSetter = setter;
 
   console.log(
     "Decky HDR: plugin-level HDR request",
@@ -325,7 +726,7 @@ function setSteamHdrPluginLevel(
   );
 
   return Promise.resolve(
-    module.qt(
+    setter(
       "gamescope_hdr_enabled",
       enabled
     )
@@ -337,7 +738,8 @@ function setSteamHdrPluginLevel(
 
 
 async function applyCachedHdrForLaunch(
-  appid: string
+  appid: string,
+  gameName = ""
 ) {
   if (!runtimeAutoHdrEnabled) {
     console.log(
@@ -369,14 +771,21 @@ async function applyCachedHdrForLaunch(
     pcgwLaunchCacheRevision;
 
   let info =
-    pcgwLaunchCache.get(appid);
+    getFrontendHdrInfoForApp(
+      appid,
+      gameName
+    );
 
   if (!info) {
     let cached: HdrInfo | null = null;
 
     try {
-      cached =
-        await getCachedHdrInfo(appid);
+      cached = gameName
+        ? await getCachedHdrInfo(
+            appid,
+            gameName
+          )
+        : await getCachedHdrInfo(appid);
 
     } catch (e) {
       console.warn(
@@ -411,11 +820,17 @@ async function applyCachedHdrForLaunch(
     } else if (
       cacheRevision === pcgwLaunchCacheRevision
     ) {
-      info = pcgwLaunchCache.get(appid);
+      info = getFrontendHdrInfoForApp(
+        appid,
+        gameName
+      );
     } else if (
       cacheRevision !== pcgwLaunchCacheRevision
     ) {
-      info = pcgwLaunchCache.get(appid);
+      info = getFrontendHdrInfoForApp(
+        appid,
+        gameName
+      );
     }
   }
 
@@ -600,6 +1015,8 @@ function handleAppLifetimeNotification(
 type SteamLaunchCycle = {
   cycleId: number;
   gameId: string;
+  appid: string;
+  nonSteam: boolean;
   firstStartArgs: any[];
   launchActionEnded: boolean;
 };
@@ -647,9 +1064,13 @@ function probableSteamGameId(
   const value = eventArgs?.[1];
 
   if (
-    typeof value === "number" ||
-    typeof value === "string"
+    typeof value === "number" &&
+    Number.isInteger(value)
   ) {
+    return BigInt(value).toString();
+  }
+
+  if (typeof value === "string") {
     return String(value);
   }
 
@@ -681,12 +1102,39 @@ function beginSteamLaunchCycle(
 
   steamLaunchCycleCounter += 1;
 
+  const gameId =
+    probableSteamGameId(
+      eventArgs
+    );
+
+  const identity =
+    resolveSteamLaunchIdentity(gameId);
+
+  if (!identity) {
+    steamActiveLaunchCycle = {
+      cycleId: steamLaunchCycleCounter,
+      gameId,
+      appid: "-",
+      nonSteam: false,
+      firstStartArgs:
+        normalizeSteamLaunchArgs(
+          eventArgs
+        ),
+      launchActionEnded: false,
+    };
+
+    console.warn(
+      "Decky HDR: launch identity unavailable",
+      gameId
+    );
+    return;
+  }
+
   const cycle: SteamLaunchCycle = {
     cycleId: steamLaunchCycleCounter,
-    gameId:
-      probableSteamGameId(
-        eventArgs
-      ),
+    gameId,
+    appid: identity.appid,
+    nonSteam: identity.nonSteam,
     firstStartArgs:
       normalizeSteamLaunchArgs(
         eventArgs
@@ -702,7 +1150,8 @@ function beginSteamLaunchCycle(
   );
 
   void applyCachedHdrForLaunch(
-    cycle.gameId
+    cycle.appid,
+    identity.gameName
   );
 
 }
@@ -1100,9 +1549,49 @@ async function runPcgwWarmupQueue() {
 
       try {
         const result =
-          await getHdrInfo(
-            String(game.appid)
+          await getHdrInfoForApp(
+            String(game.appid),
+            game.nonSteam
+              ? getNonSteamGameName(
+                  String(game.appid)
+                )
+              : "",
+            game.nonSteam
           );
+
+        if (
+          game.nonSteam &&
+          result.lookup_title !==
+            getNonSteamGameName(
+              String(game.appid)
+            )
+        ) {
+          console.log(
+            "Decky HDR: stale Non-Steam warmup ignored",
+            game.appid
+          );
+
+          updatePcgwWarmupStats({
+            completed:
+              pcgwWarmupStats.completed + 1,
+            cacheHits:
+              pcgwWarmupStats.cacheHits +
+              (result.cached ? 1 : 0),
+            fetched:
+              pcgwWarmupStats.fetched +
+              (result.cached ? 0 : 1),
+          });
+
+          if (
+            pcgwWarmupQueue.length > 0
+          ) {
+            await sleepPcgwWarmup(
+              2200
+            );
+          }
+
+          continue;
+        }
 
         pcgwLaunchCache.set(
           String(game.appid),
@@ -1387,6 +1876,7 @@ function PcgwLibraryWarmupStatus() {
 type InstalledSteamGame = {
   appid: number;
   name: string;
+  nonSteam: boolean;
 };
 
 
@@ -1455,13 +1945,18 @@ function readInstalledSteamGames():
 
           /*
            * app_type 1 = normal Steam game.
+           * app_type 1073741824 = Non-Steam shortcut.
            *
            * Use LOCAL per-client state rather than
            * "most available", so remote-streamable
            * games are not counted as locally installed.
            */
           return (
-            app.app_type === 1 &&
+            (
+              app.app_type === 1 ||
+              app.app_type ===
+                NON_STEAM_APP_TYPE
+            ) &&
             app.local_per_client_data
               ?.installed === true &&
             Number.isInteger(app.appid) &&
@@ -1470,14 +1965,25 @@ function readInstalledSteamGames():
         }
       )
       .map(
-        (app: any) => ({
-          appid: app.appid,
-          name:
+        (app: any) => {
+          const nonSteam =
+            isNonSteamOverview(app);
+          const name =
             String(
               app.display_name ??
               `App ${app.appid}`
-            ),
-        })
+            );
+
+          if (nonSteam) {
+            rememberNonSteamOverview(app);
+          }
+
+          return {
+            appid: app.appid,
+            name,
+            nonSteam,
+          };
+        }
       );
 
   games.sort(
@@ -1925,8 +2431,10 @@ const DeckyHdrButton =
 
 function HdrLibraryBadge({
   appid,
+  gameName = "",
 }: {
   appid: string;
+  gameName?: string;
 }) {
   const anchorRef =
     useRef<HTMLDivElement | null>(null);
@@ -1939,7 +2447,10 @@ function HdrLibraryBadge({
 
   const [info, setInfo] =
     useState<HdrInfo | undefined>(
-      () => pcgwLaunchCache.get(appid)
+      () => getFrontendHdrInfoForApp(
+        appid,
+        gameName
+      )
     );
 
   const [
@@ -2032,12 +2543,20 @@ function HdrLibraryBadge({
 
     const update = () => {
       setInfo(
-        pcgwLaunchCache.get(appid)
+        getFrontendHdrInfoForApp(
+          appid,
+          gameName
+        )
       );
     };
 
     const loadIfMissing = async () => {
-      if (pcgwLaunchCache.has(appid)) {
+      if (
+        getFrontendHdrInfoForApp(
+          appid,
+          gameName
+        )
+      ) {
         return;
       }
 
@@ -2048,7 +2567,20 @@ function HdrLibraryBadge({
         );
 
         const result =
-          await getHdrInfo(appid);
+          await getHdrInfoForApp(
+            appid,
+            gameName
+          );
+
+        if (
+          gameName &&
+          (
+            result.non_steam !== true ||
+            result.lookup_title !== gameName
+          )
+        ) {
+          return;
+        }
 
         /*
          * Keep a completed lookup even if the user
@@ -2091,7 +2623,7 @@ function HdrLibraryBadge({
       cancelled = true;
       pcgwWarmupSubscribers.delete(update);
     };
-  }, [appid]);
+  }, [appid, gameName]);
 
 
   /*
@@ -3223,6 +3755,27 @@ function getHdrMiniBadgeAppId(
     return null;
   }
 
+  /*
+   * Custom portrait artwork for Non-Steam shortcuts is
+   * stored as <shortcut-appid>p.<extension> in Steam's
+   * userdata grid directory.
+   */
+  const shortcutPortrait =
+    src.match(
+      /\/(?:grid|customimages)\/(\d+)p\.(?:avif|jpe?g|png|webp)(?:[?#]|$)/i
+    );
+
+  if (
+    shortcutPortrait &&
+    isNonSteamOverview(
+      getSteamAppOverview(
+        shortcutPortrait[1]
+      )
+    )
+  ) {
+    return shortcutPortrait[1];
+  }
+
   if (
     !/library_(?:600x900|capsule)/i.test(src)
   ) {
@@ -3243,7 +3796,11 @@ function getHdrMiniBadgeAppId(
       /\/(\d+)_library_(?:600x900|capsule)/i
     );
 
-  return legacy?.[1] ?? null;
+  if (legacy) {
+    return legacy[1];
+  }
+
+  return null;
 }
 
 
@@ -3293,6 +3850,10 @@ function removeHdrMiniBadge(
     .forEach(
       (badge) => badge.remove()
     );
+
+  parent.classList.remove(
+    "decky-hdr-mini-badge-host"
+  );
 }
 
 
@@ -3305,8 +3866,34 @@ function removeAllHdrMiniBadges() {
       ".decky-hdr-mini-badge"
     )
     .forEach(
-      (badge) => badge.remove()
+      (badge) => {
+        badge.parentElement?.classList.remove(
+          "decky-hdr-mini-badge-host"
+        );
+        badge.remove();
+      }
     );
+}
+
+
+function removeHdrMiniBadgesForApp(
+  appid: string
+) {
+  const doc = getHdrSteamUiDocument();
+
+  doc?.querySelectorAll("img")
+    .forEach((node) => {
+      const img = node as HTMLImageElement;
+
+      if (
+        getHdrMiniBadgeAppId(img.src) === appid &&
+        img.parentElement
+      ) {
+        removeHdrMiniBadge(
+          img.parentElement
+        );
+      }
+    });
 }
 
 
@@ -3361,30 +3948,45 @@ function renderHdrMiniBadge(
     return;
   }
 
-  removeHdrMiniBadge(parent);
-
   const doc =
     parent.ownerDocument;
 
   const presentation =
     getHdrMiniBadgePresentation(info);
 
-  const computed =
-    doc.defaultView
-      ?.getComputedStyle(parent);
+  const signature = [
+    info.appid,
+    info.hdr,
+    presentation.label,
+    presentation.color,
+    info.source ?? "PCGamingWiki",
+  ].join("|");
+
+  const existing =
+    parent.querySelector(
+      ".decky-hdr-mini-badge"
+    ) as HTMLElement | null;
 
   if (
-    !computed ||
-    computed.position === "static"
+    existing?.dataset
+      ?.deckyHdrSignature === signature
   ) {
-    parent.style.position = "relative";
+    return;
   }
+
+  removeHdrMiniBadge(parent);
+  parent.classList.add(
+    "decky-hdr-mini-badge-host"
+  );
 
   const badge =
     doc.createElement("div");
 
   badge.className =
     "decky-hdr-mini-badge";
+
+  badge.dataset.deckyHdrSignature =
+    signature;
 
   badge.title =
     `${presentation.label} · ${
@@ -3415,6 +4017,7 @@ function renderHdrMiniBadge(
       pointerEvents: "none",
       overflow: "hidden",
       boxSizing: "border-box",
+      contain: "layout paint style",
     } as Partial<CSSStyleDeclaration>
   );
 
@@ -3482,11 +4085,39 @@ function renderHdrMiniBadge(
 }
 
 
+function ensureHdrMiniBadgeStyles(
+  doc: Document
+) {
+  if (
+    doc.getElementById?.(
+      "decky-hdr-mini-badge-styles"
+    )
+  ) {
+    return;
+  }
+
+  if (typeof doc.createElement !== "function") {
+    return;
+  }
+
+  const style = doc.createElement("style");
+  style.id = "decky-hdr-mini-badge-styles";
+  style.textContent = `
+    :where(.decky-hdr-mini-badge-host) {
+      position: relative;
+    }
+  `;
+
+  (doc.head ?? doc.documentElement)
+    ?.appendChild(style);
+}
+
+
 function renderHdrMiniBadgesForApp(
   appid: string
 ) {
   const info =
-    pcgwLaunchCache.get(appid);
+    getFrontendHdrInfoForApp(appid);
 
   if (!info) {
     return;
@@ -3551,7 +4182,9 @@ async function getHdrAllSteamLibraryIds():
 
         if (
           appType !== undefined &&
-          appType !== 1
+          appType !== 1 &&
+          appType !==
+            NON_STEAM_APP_TYPE
         ) {
           continue;
         }
@@ -3560,6 +4193,10 @@ async function getHdrAllSteamLibraryIds():
       ids.add(
         String(numericId)
       );
+
+      if (isNonSteamOverview(entry)) {
+        rememberNonSteamOverview(entry);
+      }
     }
   };
 
@@ -3619,6 +4256,16 @@ async function getHdrAllSteamLibraryIds():
             String(numericId)
           );
         }
+
+        addEntries(
+          Array.isArray(appStore?.allApps)
+            ? appStore.allApps.filter(
+                (app: any) =>
+                  isNonSteamOverview(app)
+              )
+            : [],
+          true
+        );
 
         if (ids.size > 0) {
           console.log(
@@ -3814,7 +4461,7 @@ function queueHdrMiniBadgeApp(
   }
 
   if (
-    pcgwLaunchCache.has(appid)
+    getFrontendHdrInfoForApp(appid)
   ) {
     hdrMiniBadgeCompletedIds.add(
       appid
@@ -4006,20 +4653,45 @@ async function runHdrMiniBadgeQueue() {
       }
 
       let networkFetch = false;
+      let retryForNewTitle = false;
 
       try {
+        const lookupGameName =
+          getNonSteamGameName(appid);
         let info =
-          pcgwLaunchCache.get(appid);
+          getFrontendHdrInfoForApp(
+            appid,
+            lookupGameName
+          );
 
         if (!info) {
           info =
-            await getHdrInfo(appid);
+            await getHdrInfoForApp(
+              appid,
+              lookupGameName
+            );
 
           if (
             runtimeGeneration !==
               hdrMiniBadgeRuntimeGeneration
           ) {
             return;
+          }
+
+          if (
+            info.non_steam === true &&
+            info.lookup_title !==
+              getNonSteamGameName(appid)
+          ) {
+            retryForNewTitle = true;
+
+            if (!info.cached) {
+              await sleepPcgwWarmup(
+                2200
+              );
+            }
+
+            continue;
           }
 
           networkFetch =
@@ -4071,9 +4743,19 @@ async function runHdrMiniBadgeQueue() {
           e
         );
 
-        hdrMiniBadgeCompletedIds.add(
-          appid
-        );
+        if (
+          String(e).includes(
+            "Non-Steam title unavailable"
+          )
+        ) {
+          hdrMiniBadgeCompletedIds.delete(
+            appid
+          );
+        } else {
+          hdrMiniBadgeCompletedIds.add(
+            appid
+          );
+        }
 
       } finally {
         if (
@@ -4083,6 +4765,15 @@ async function runHdrMiniBadgeQueue() {
           hdrMiniBadgeQueuedIds.delete(
             appid
           );
+
+          if (retryForNewTitle) {
+            hdrMiniBadgeQueuedIds.add(
+              appid
+            );
+            hdrMiniBadgeQueue.push(
+              appid
+            );
+          }
 
           updateHdrMiniBadgeProgress();
         }
@@ -4149,7 +4840,7 @@ function processHdrMiniBadgeImage(
   }
 
   const cached =
-    pcgwLaunchCache.get(appid);
+    getFrontendHdrInfoForApp(appid);
 
   if (cached) {
     renderHdrMiniBadge(
@@ -4183,14 +4874,14 @@ function scanHdrMiniBadgeImages(
     return;
   }
 
-  doc
-    .querySelectorAll("img")
-    .forEach(
-      (node) =>
-        processHdrMiniBadgeImage(
-          node as HTMLImageElement
-        )
-    );
+  const images = doc.querySelectorAll("img");
+
+  images.forEach(
+    (node) =>
+      processHdrMiniBadgeImage(
+        node as HTMLImageElement
+      )
+  );
 }
 
 
@@ -4312,6 +5003,8 @@ function attachHdrMiniBadgeObserver(
       handleHdrMiniBadgeMutations
     );
 
+  ensureHdrMiniBadgeStyles(doc);
+
   scanHdrMiniBadgeImages(doc);
   updateHdrMiniBadgeProgress();
 
@@ -4364,16 +5057,17 @@ function startHdrMiniBadgeRuntime() {
         ) {
           void initializeHdrMiniBadgeTargets();
         }
+
       },
       500
     );
 
   hdrMiniBadgeLibrarySubscriber =
     () => {
-      refreshHdrMiniBadges();
-
       if (hdrMiniBadgeTargetsInitialized) {
         void refreshHdrMiniBadgeLibraryTargets();
+      } else {
+        refreshHdrMiniBadges();
       }
     };
 
@@ -4444,13 +5138,11 @@ if (
   const doc =
     getHdrSteamUiDocument();
 
-  doc
-    ?.querySelectorAll(
-      ".decky-hdr-mini-badge"
-    )
-    .forEach(
-      (badge) => badge.remove()
-    );
+  removeAllHdrMiniBadges();
+
+  doc?.getElementById?.(
+    "decky-hdr-mini-badge-styles"
+  )?.remove();
 
   console.log(
     "Decky HDR: mini library badges stopped"
@@ -4557,6 +5249,24 @@ function startHdrLibraryBadgePatch() {
                 return ret;
               }
 
+              const gameName =
+                isNonSteamOverview(overview)
+                  ? rememberNonSteamOverview(
+                      overview
+                    )
+                  : "";
+
+              if (
+                isNonSteamOverview(overview) &&
+                !gameName
+              ) {
+                  console.warn(
+                    "Decky HDR: Non-Steam title unavailable",
+                    appid
+                  );
+                  return ret;
+              }
+
               const children =
                 container.props.children;
 
@@ -4576,6 +5286,7 @@ function startHdrLibraryBadgePatch() {
                 <HdrLibraryBadge
                   key={`decky-hdr-${appid}`}
                   appid={appid}
+                  gameName={gameName}
                 />;
 
               if (badgeIndex === -1) {
@@ -4590,7 +5301,12 @@ function startHdrLibraryBadgePatch() {
                   children[
                     badgeIndex
                   ]?.props?.appid ?? ""
-                ) !== appid
+                ) !== appid ||
+                String(
+                  children[
+                    badgeIndex
+                  ]?.props?.gameName ?? ""
+                ) !== gameName
               ) {
                 /*
                  * Steam may reuse the same library route

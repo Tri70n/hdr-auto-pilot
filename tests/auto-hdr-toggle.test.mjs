@@ -11,6 +11,11 @@ const compiled = ts.transpileModule(`${source}
   export const toggleTest = {
     Content, refreshRuntimeHdrSettings, applyCachedHdrForLaunch,
     handleAppLifetimeNotification, stopSteamLaunchRuntime, pcgwLaunchCache,
+    resolveSteamLaunchIdentity, getHdrAllSteamLibraryIds,
+    getHdrMiniBadgeAppId, getHdrInfoForApp,
+    getFrontendHdrInfoForApp, getSteamSettingSetter,
+    renderHdrMiniBadge,
+    beginSteamLaunchCycle, readInstalledSteamGames,
     beginHdrCacheClear: typeof beginHdrCacheClear === "function"
       ? beginHdrCacheClear
       : () => pcgwLaunchCache.clear(),
@@ -41,6 +46,12 @@ const compiled = ts.transpileModule(`${source}
       queueApp: queueHdrMiniBadgeApp,
       startUiModeTracking: startHdrMiniBadgeUiModeTracking,
       stopRuntime: stopHdrMiniBadgeRuntime,
+      setTargetsInitialized(value) {
+        hdrMiniBadgeTargetsInitialized = value;
+      },
+      notifyLibrary() {
+        hdrMiniBadgeLibrarySubscriber?.();
+      },
       state(appid) {
         return {
           cached: pcgwLaunchCache.has(appid),
@@ -108,7 +119,9 @@ function createHarness(initialEnabled, initialRuntimeRead, options = {}) {
   const toastMessages = [];
   const domQueries = [];
   const cacheOnlyCalls = [];
+  const cacheOnlyArgs = [];
   const networkCalls = [];
+  const networkArgs = [];
   let uiModeHandler;
   let uiModeUnregisters = 0;
   let reads = 0;
@@ -165,6 +178,7 @@ function createHarness(initialEnabled, initialRuntimeRead, options = {}) {
         if (name === "get_cached_hdr_info") {
           const [appid] = args;
           cacheOnlyCalls.push(appid);
+          cacheOnlyArgs.push(args);
           if (options.cacheOnlyError) {
             return Promise.reject(options.cacheOnlyError);
           }
@@ -175,6 +189,7 @@ function createHarness(initialEnabled, initialRuntimeRead, options = {}) {
         }
         if (name === "get_hdr_info") {
           networkCalls.push(args[0]);
+          networkArgs.push(args);
           if (options.networkDeferred) {
             return options.networkDeferred.promise;
           }
@@ -217,6 +232,9 @@ function createHarness(initialEnabled, initialRuntimeRead, options = {}) {
     },
   };
   const steamClient = {
+    Apps: {
+      GetAllApps: () => Promise.resolve(options.allApps ?? []),
+    },
     UI: {
       GetUIMode: () => Promise.resolve(options.uiMode ?? 4),
       RegisterForUIModeChanged: (handler) => {
@@ -230,6 +248,31 @@ function createHarness(initialEnabled, initialRuntimeRead, options = {}) {
       },
     },
   };
+  const currentSettingFactory = function currentSettingFactory() {
+    // SteamClient.Settings.SetSetting clientSettings
+  };
+  const currentSettingModule = {
+    qt(setting, enabled) {
+      // SteamClient.Settings.SetSetting
+      hdrWrites.push([setting, enabled]);
+    },
+  };
+  const webpackFactories =
+    options.webpackFactories ?? {
+      39828: currentSettingFactory,
+    };
+  const webpackModules =
+    options.webpackModules ?? {
+      39828: currentSettingModule,
+    };
+  const webpackRequire = (moduleId) => {
+    options.webpackRequireCalls?.push(moduleId);
+    if (!(moduleId in webpackModules)) {
+      throw new Error(`Unknown module ${moduleId}`);
+    }
+    return webpackModules[moduleId];
+  };
+  webpackRequire.m = webpackFactories;
   class MutationObserver {
     constructor(callback) {
       this.callback = callback;
@@ -256,6 +299,7 @@ function createHarness(initialEnabled, initialRuntimeRead, options = {}) {
     SteamClient: steamClient,
     window: {
       SteamClient: steamClient,
+      appStore: options.appStore,
       location: { pathname: "/routes/library/home" },
       setInterval: () => 1,
       clearInterval() {},
@@ -266,9 +310,7 @@ function createHarness(initialEnabled, initialRuntimeRead, options = {}) {
       settingsStore: { clientSettings: { gamescope_hdr_enabled: false } },
       webpackChunksteamui: {
         push([, , initialize]) {
-          initialize(() => ({
-            qt(setting, enabled) { hdrWrites.push([setting, enabled]); },
-          }));
+          initialize(webpackRequire);
         },
       },
     },
@@ -285,7 +327,7 @@ function createHarness(initialEnabled, initialRuntimeRead, options = {}) {
   }
 
   return {
-    saves, toasts, toastMessages, domQueries, initialSettings, cacheOnlyCalls, networkCalls, hdrWrites,
+    saves, toasts, toastMessages, domQueries, initialSettings, cacheOnlyCalls, cacheOnlyArgs, networkCalls, networkArgs, hdrWrites,
     get persisted() { return persisted; },
     initialize: () => runtime.refreshRuntimeHdrSettings(),
     async mount() {
@@ -337,6 +379,18 @@ function createHarness(initialEnabled, initialRuntimeRead, options = {}) {
     },
     clearHdrWrites: () => { hdrWrites.length = 0; },
     runLaunch: (appid = "123") => runtime.applyCachedHdrForLaunch(appid),
+    resolveLaunchIdentity: (gameId) => runtime.resolveSteamLaunchIdentity(gameId),
+    getAllLibraryIds: () => runtime.getHdrAllSteamLibraryIds(),
+    miniBadgeAppId: (src) => runtime.getHdrMiniBadgeAppId(src),
+    lookupApp: (appid, gameName = "") => runtime.getHdrInfoForApp(appid, gameName),
+    frontendInfo: (appid, gameName = "") => runtime.getFrontendHdrInfoForApp(appid, gameName),
+    renderMiniBadge: (img, info) => runtime.renderHdrMiniBadge(img, info),
+    settingSetter: () => runtime.getSteamSettingSetter(webpackRequire),
+    startGame: async (gameId) => {
+      runtime.beginSteamLaunchCycle([0, gameId]);
+      await flush();
+    },
+    installedGames: () => runtime.readInstalledSteamGames(),
   };
 }
 
@@ -713,6 +767,586 @@ test("a frontend cache entry completed during the local RPC is used immediately"
   await launch;
   assert.deepEqual(h.hdrWrites, [["gamescope_hdr_enabled", true]]);
   assert.deepEqual(h.networkCalls, []);
+});
+
+const nonSteamOverview = {
+  appid: 3380832300,
+  display_name: "Gigapocalypse",
+  app_type: 1073741824,
+  canonicalAppType: 1,
+  m_gameid: "14520564161794015232",
+  local_per_client_data: { installed: true },
+};
+
+function appStoreWith(...apps) {
+  const store = {
+    overviewCalls: 0,
+    allApps: apps,
+    GetAppOverviewByAppID(appid) {
+      store.overviewCalls += 1;
+      return apps.find((app) => app.appid === appid);
+    },
+  };
+  return store;
+}
+
+test("verified Non-Steam GameID resolves to its shortcut AppID and title", () => {
+  const h = createHarness(true, undefined, {
+    appStore: appStoreWith(nonSteamOverview),
+  });
+
+  assert.deepEqual({ ...h.resolveLaunchIdentity(nonSteamOverview.m_gameid) }, {
+    appid: "3380832300",
+    gameName: "Gigapocalypse",
+    nonSteam: true,
+  });
+});
+
+test("Non-Steam GameID is rejected without a matching shortcut overview", () => {
+  const absent = createHarness(true, undefined, {
+    appStore: appStoreWith(),
+  });
+  assert.equal(absent.resolveLaunchIdentity(nonSteamOverview.m_gameid), null);
+
+  const mismatched = createHarness(true, undefined, {
+    appStore: appStoreWith({
+      ...nonSteamOverview,
+      m_gameid: "14520564161794015233",
+    }),
+  });
+  assert.equal(mismatched.resolveLaunchIdentity(nonSteamOverview.m_gameid), null);
+});
+
+test("numeric m_gameid metadata is compared without string precision loss", () => {
+  const h = createHarness(true, undefined, {
+    appStore: appStoreWith({
+      ...nonSteamOverview,
+      m_gameid: Number(nonSteamOverview.m_gameid),
+    }),
+  });
+
+  assert.equal(
+    h.resolveLaunchIdentity(nonSteamOverview.m_gameid)?.appid,
+    "3380832300",
+  );
+});
+
+test("a numeric AppID alone is not classified as Non-Steam", () => {
+  const h = createHarness(true, undefined, {
+    appStore: appStoreWith(),
+  });
+
+  assert.deepEqual({ ...h.resolveLaunchIdentity("3380832300") }, {
+    appid: "3380832300",
+    gameName: "",
+    nonSteam: false,
+  });
+});
+
+test("Non-Steam metadata lookup sends the verified shortcut title", async () => {
+  const result = {
+    appid: "3380832300",
+    game: "Gigapocalypse",
+    page: "Gigapocalypse",
+    hdr: "false",
+    non_steam: true,
+    cached: false,
+    automatic_action: "disable",
+  };
+  const h = createHarness(true, undefined, {
+    appStore: appStoreWith(nonSteamOverview),
+    networkResult: result,
+  });
+
+  assert.equal(await h.lookupApp("3380832300"), result);
+  assert.deepEqual(h.networkArgs, [["3380832300", "Gigapocalypse"]]);
+});
+
+test("known Non-Steam title does not depend on a second AppStore lookup", async () => {
+  const result = {
+    appid: "3380832300",
+    game: "Gigapocalypse",
+    page: "Gigapocalypse",
+    hdr: "false",
+    non_steam: true,
+    cached: false,
+    automatic_action: "disable",
+  };
+  const h = createHarness(true, undefined, {
+    appStore: appStoreWith(),
+    networkResult: result,
+  });
+
+  await h.lookupApp("3380832300", "Gigapocalypse");
+  assert.deepEqual(h.networkArgs, [["3380832300", "Gigapocalypse"]]);
+});
+
+test("Non-Steam shortcut without a title never enters the Steam AppID lookup", async () => {
+  const h = createHarness(true, undefined, {
+    appStore: appStoreWith({
+      ...nonSteamOverview,
+      display_name: "   ",
+    }),
+  });
+
+  await assert.rejects(
+    h.lookupApp("3380832300"),
+    /Non-Steam title unavailable/,
+  );
+  assert.deepEqual(h.networkCalls, []);
+});
+
+test("Non-Steam START uses the shortcut cache key and restores on lifetime end", async () => {
+  const info = {
+    ...nativePersistentInfo,
+    appid: "3380832300",
+    game: "Gigapocalypse",
+    page: "Gigapocalypse",
+    non_steam: true,
+  };
+  const h = createHarness(true, undefined, {
+    appStore: appStoreWith(nonSteamOverview),
+    persistentCache: { "3380832300": info },
+  });
+  await h.initialize();
+  h.clearLaunchCache();
+
+  await h.startGame(nonSteamOverview.m_gameid);
+  assert.deepEqual(h.cacheOnlyCalls, ["3380832300"]);
+  assert.deepEqual(h.cacheOnlyArgs, [["3380832300", "Gigapocalypse"]]);
+  assert.deepEqual(h.hdrWrites, [["gamescope_hdr_enabled", true]]);
+
+  await h.exitApp("3380832300");
+  assert.deepEqual(h.hdrWrites, [
+    ["gamescope_hdr_enabled", true],
+    ["gamescope_hdr_enabled", false],
+  ]);
+});
+
+test("Non-Steam START rejects an untyped legacy frontend cache entry", async () => {
+  const info = {
+    ...nativePersistentInfo,
+    appid: "3380832300",
+    game: "Gigapocalypse",
+    page: "Gigapocalypse",
+    non_steam: true,
+    lookup_title: "Gigapocalypse",
+  };
+  const h = createHarness(true, undefined, {
+    appStore: appStoreWith(nonSteamOverview),
+    persistentCache: { "3380832300": info },
+  });
+  await h.initialize();
+  h.setLaunchCache("3380832300", {
+    ...sdrPersistentInfo,
+    appid: "3380832300",
+  });
+
+  await h.startGame(nonSteamOverview.m_gameid);
+  assert.deepEqual(h.cacheOnlyArgs, [["3380832300", "Gigapocalypse"]]);
+  assert.deepEqual(h.hdrWrites, [["gamescope_hdr_enabled", true]]);
+});
+
+test("Non-Steam START applies the shortcut override", async () => {
+  const info = {
+    ...nativePersistentInfo,
+    appid: "3380832300",
+    game: "Gigapocalypse",
+    page: "Gigapocalypse",
+    non_steam: true,
+  };
+  const h = createHarness(true, undefined, {
+    appStore: appStoreWith(nonSteamOverview),
+    overrideAppIds: ["3380832300"],
+    persistentCache: { "3380832300": info },
+  });
+  await h.initialize();
+  h.clearLaunchCache();
+
+  await h.startGame(nonSteamOverview.m_gameid);
+  assert.deepEqual(h.hdrWrites, [["gamescope_hdr_enabled", false]]);
+});
+
+test("numeric Non-Steam GameID preserves its exact integer identity", async () => {
+  const info = {
+    ...nativePersistentInfo,
+    appid: "3380832300",
+    non_steam: true,
+  };
+  const h = createHarness(true, undefined, {
+    appStore: appStoreWith(nonSteamOverview),
+    persistentCache: { "3380832300": info },
+  });
+  await h.initialize();
+  h.clearLaunchCache();
+
+  await h.startGame(Number(nonSteamOverview.m_gameid));
+  assert.deepEqual(h.cacheOnlyCalls, ["3380832300"]);
+  assert.deepEqual(h.hdrWrites, [["gamescope_hdr_enabled", true]]);
+});
+
+test("existing Steam START behavior is retained for other app types", async () => {
+  const overview = {
+    appid: 999,
+    display_name: "Existing application",
+    app_type: 8,
+  };
+  const info = {
+    ...nativePersistentInfo,
+    appid: "999",
+  };
+  const h = createHarness(true, undefined, {
+    appStore: appStoreWith(overview),
+    persistentCache: { "999": info },
+  });
+  await h.initialize();
+  h.clearLaunchCache();
+
+  await h.startGame("999");
+  assert.deepEqual(h.cacheOnlyCalls, ["999"]);
+  assert.deepEqual(h.hdrWrites, [["gamescope_hdr_enabled", true]]);
+});
+
+test("current Steam settings module is discovered and applies regular launch HDR", async () => {
+  const info = {
+    ...nativePersistentInfo,
+    appid: "3669870",
+  };
+  const h = createHarness(true, undefined, {
+    appStore: appStoreWith({
+      appid: 3669870,
+      display_name: "CONTROL Resonant",
+      app_type: 1,
+    }),
+    persistentCache: { "3669870": info },
+  });
+  await h.initialize();
+  h.clearLaunchCache();
+
+  await h.startGame("3669870");
+
+  assert.deepEqual(h.cacheOnlyCalls, ["3669870"]);
+  assert.deepEqual(h.hdrWrites, [
+    ["gamescope_hdr_enabled", true],
+  ]);
+});
+
+test("ambiguous Steam settings setter discovery fails closed", () => {
+  const factoryA = function factoryA() {
+    // SteamClient.Settings.SetSetting clientSettings
+  };
+  const factoryB = function factoryB() {
+    // SteamClient.Settings.SetSetting clientSettings
+  };
+  const setterA = function setterA(setting, value) {
+    // SteamClient.Settings.SetSetting
+    return [setting, value];
+  };
+  const setterB = function setterB(setting, value) {
+    // SteamClient.Settings.SetSetting
+    return [setting, value];
+  };
+  const h = createHarness(true, undefined, {
+    webpackFactories: { 1: factoryA, 2: factoryB },
+    webpackModules: {
+      1: { setterA },
+      2: { setterB },
+    },
+  });
+
+  assert.equal(h.settingSetter(), null);
+});
+
+test("missing legacy Steam module is not required during setter discovery", () => {
+  const requireCalls = [];
+  const h = createHarness(true, undefined, {
+    webpackRequireCalls: requireCalls,
+  });
+
+  assert.equal(typeof h.settingSetter(), "function");
+  assert.deepEqual(requireCalls, ["39828"]);
+});
+
+test("verified legacy Steam setter remains preferred when available", () => {
+  const writes = [];
+  const legacyFactory = function legacyFactory() {};
+  const currentFactory = function currentFactory() {
+    // SteamClient.Settings.SetSetting clientSettings
+  };
+  const h = createHarness(true, undefined, {
+    webpackFactories: {
+      33867: legacyFactory,
+      39828: currentFactory,
+    },
+    webpackModules: {
+      33867: {
+        qt(setting, enabled) {
+          writes.push([setting, enabled]);
+        },
+      },
+      39828: {
+        qt(setting, enabled) {
+          // SteamClient.Settings.SetSetting
+          return [setting, enabled];
+        },
+      },
+    },
+  });
+
+  const setter = h.settingSetter();
+  setter("gamescope_hdr_enabled", true);
+  assert.deepEqual(writes, [
+    ["gamescope_hdr_enabled", true],
+  ]);
+});
+
+test("regular mini-badge cache reads avoid synchronous AppStore lookups", () => {
+  const appStore = appStoreWith({
+    appid: 391220,
+    display_name: "Rise of the Tomb Raider",
+    app_type: 1,
+  });
+  const h = createHarness(true, undefined, {
+    appStore,
+  });
+  h.setLaunchCache("391220", {
+    ...nativePersistentInfo,
+    appid: "391220",
+  });
+
+  for (let index = 0; index < 1000; index += 1) {
+    assert.equal(
+      h.frontendInfo("391220")?.hdr,
+      "true",
+    );
+  }
+
+  assert.equal(appStore.overviewCalls, 0);
+});
+
+test("identical mini badges avoid layout reads and duplicate DOM writes", () => {
+  const h = createHarness(true);
+  let computedStyleCalls = 0;
+  let appendCalls = 0;
+  const badges = [];
+  const classes = new Set();
+  const makeElement = () => ({
+    className: "",
+    dataset: {},
+    style: {},
+    parentElement: null,
+    appendChild() {},
+    remove() {
+      const index = badges.indexOf(this);
+      if (index >= 0) badges.splice(index, 1);
+    },
+  });
+  const doc = {
+    defaultView: {
+      getComputedStyle() {
+        computedStyleCalls += 1;
+        return { position: "static" };
+      },
+    },
+    createElement: makeElement,
+  };
+  const parent = {
+    ownerDocument: doc,
+    style: {},
+    classList: {
+      add(value) { classes.add(value); },
+      remove(value) { classes.delete(value); },
+    },
+    querySelector(selector) {
+      return selector === ".decky-hdr-mini-badge"
+        ? badges[0] ?? null
+        : null;
+    },
+    querySelectorAll(selector) {
+      return selector === ".decky-hdr-mini-badge"
+        ? [...badges]
+        : [];
+    },
+    appendChild(node) {
+      appendCalls += 1;
+      node.parentElement = parent;
+      badges.push(node);
+    },
+  };
+  const img = {
+    isConnected: true,
+    parentElement: parent,
+  };
+  const info = {
+    appid: "391220",
+    hdr: "true",
+    source: "PCGamingWiki",
+  };
+
+  h.renderMiniBadge(img, info);
+  h.renderMiniBadge(img, info);
+
+  assert.equal(computedStyleCalls, 0);
+  assert.equal(appendCalls, 1);
+  assert.equal(badges.length, 1);
+  assert.equal(
+    classes.has("decky-hdr-mini-badge-host"),
+    true,
+  );
+
+  doc.querySelectorAll = (selector) =>
+    selector === ".decky-hdr-mini-badge"
+      ? [...badges]
+      : [];
+  h.miniBadgeWatchdog.setDocument(doc);
+  h.miniBadgeToast.stopRuntime();
+
+  assert.equal(badges.length, 0);
+  assert.equal(
+    classes.has("decky-hdr-mini-badge-host"),
+    false,
+  );
+});
+
+test("unchanged installed-library notifications do not trigger full image scans", async () => {
+  const h = createHarness(true);
+  h.loadPlugin();
+  await flush();
+  h.miniBadgeToast.setTargetsInitialized(true);
+  const scansBefore = h.domQueries.filter(
+    (selector) => selector === "img"
+  ).length;
+
+  h.miniBadgeToast.notifyLibrary();
+  await flush();
+
+  assert.equal(
+    h.domQueries.filter(
+      (selector) => selector === "img"
+    ).length,
+    scansBefore,
+  );
+});
+
+test("an unresolved first START still blocks later START events in the same cycle", async () => {
+  const h = createHarness(true, undefined, {
+    appStore: appStoreWith(),
+    persistentCache: { "123": nativePersistentInfo },
+  });
+  await h.initialize();
+  h.clearLaunchCache();
+
+  await h.startGame("14520564161794015232");
+  await h.startGame("123");
+  assert.deepEqual(h.cacheOnlyCalls, []);
+  assert.deepEqual(h.hdrWrites, []);
+});
+
+test("installed library includes regular and Non-Steam games but excludes tools", () => {
+  const regular = {
+    appid: 391220,
+    display_name: "Rise of the Tomb Raider",
+    app_type: 1,
+    local_per_client_data: { installed: true },
+  };
+  const tool = {
+    appid: 999,
+    display_name: "Tool",
+    app_type: 2,
+    local_per_client_data: { installed: true },
+  };
+  const h = createHarness(true, undefined, {
+    appStore: appStoreWith(regular, nonSteamOverview, tool),
+  });
+
+  assert.deepEqual(
+    h.installedGames().map((game) => ({ ...game })),
+    [
+      { appid: 3380832300, name: "Gigapocalypse", nonSteam: true },
+      { appid: 391220, name: "Rise of the Tomb Raider", nonSteam: false },
+    ],
+  );
+});
+
+test("full library discovery merges regular Steam games and Non-Steam shortcuts", async () => {
+  const regular = {
+    appid: 391220,
+    display_name: "Rise of the Tomb Raider",
+    app_type: 1,
+  };
+  const tool = {
+    appid: 999,
+    display_name: "Tool",
+    app_type: 2,
+  };
+  const h = createHarness(true, undefined, {
+    allApps: [regular, tool],
+    appStore: appStoreWith(regular, nonSteamOverview, tool),
+  });
+
+  assert.deepEqual(
+    new Set(await h.getAllLibraryIds()),
+    new Set(["391220", "3380832300"]),
+  );
+});
+
+test("mini-badge extraction recognizes Non-Steam portrait artwork", () => {
+  const h = createHarness(true, undefined, {
+    appStore: appStoreWith(nonSteamOverview),
+  });
+  assert.equal(
+    h.miniBadgeAppId(
+      "file:///home/deck/.local/share/Steam/userdata/1/config/grid/3380832300p.png?mtime=1",
+    ),
+    "3380832300",
+  );
+  assert.equal(
+    h.miniBadgeAppId(
+      "file:///home/deck/.local/share/Steam/userdata/1/config/grid/3380832300_hero.png",
+    ),
+    null,
+  );
+  assert.equal(
+    h.miniBadgeAppId("https://example.test/wallpapers/1080p.jpg"),
+    null,
+  );
+
+  const regular = createHarness(true, undefined, {
+    appStore: appStoreWith({
+      ...nonSteamOverview,
+      appid: 391220,
+      app_type: 1,
+    }),
+  });
+  assert.equal(
+    regular.miniBadgeAppId(
+      "https://steamloopback.host/customimages/391220p.png",
+    ),
+    null,
+  );
+});
+
+test("mini-badge queue skips an untitled Non-Steam shortcut without a Steam lookup", async () => {
+  const h = createHarness(true, undefined, {
+    appStore: appStoreWith({
+      ...nonSteamOverview,
+      display_name: "",
+    }),
+  });
+  h.miniBadgeToast.reset({
+    gamepadUiActive: true,
+    networkActive: false,
+    total: 1,
+    targetIds: ["3380832300"],
+    queue: [],
+    queueRunning: false,
+  });
+
+  h.miniBadgeToast.queueApp("3380832300");
+  await flush();
+
+  assert.deepEqual(h.networkCalls, []);
+  assert.equal(h.miniBadgeToast.state("3380832300").completed, false);
 });
 
 test("mini-badge preload shows fixed start and completion toasts only at worker completion", () => {

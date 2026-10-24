@@ -4,6 +4,7 @@ import difflib
 import json
 import re
 import sys
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -76,7 +77,10 @@ def get_steam_game_name(appid: str) -> str:
     ).strip()
 
 
-def normalize_title(title: str) -> str:
+def normalize_title(
+    title: str,
+    keep_unicode: bool = False,
+) -> str:
     title = title.casefold()
 
     title = re.sub(
@@ -86,13 +90,62 @@ def normalize_title(title: str) -> str:
     )
 
     title = re.sub(
-        r"[^a-z0-9]+",
+        r"[\W_]+" if keep_unicode else r"[^a-z0-9]+",
         " ",
         title,
+        flags=re.UNICODE,
     )
 
     return " ".join(
         title.split()
+    )
+
+
+def normalize_non_steam_title(title: str) -> str:
+    title = re.sub(
+        r"[™®©]",
+        "",
+        str(title),
+    )
+    title = unicodedata.normalize(
+        "NFKC",
+        title,
+    ).casefold()
+
+    normalized = []
+
+    for character in title:
+        category = unicodedata.category(character)
+
+        if category[0] in ("L", "M", "N"):
+            normalized.append(character)
+        else:
+            # Treat punctuation, Unicode dash variants, and all
+            # typographic whitespace as equivalent separators.
+            normalized.append(" ")
+
+    return " ".join(
+        "".join(normalized).split()
+    )
+
+
+NON_STEAM_EXACT_TITLE_ALIASES = {
+    normalize_non_steam_title(
+        "The Witcher 3: Wild Hunt - Remastered"
+    ): (
+        "The Witcher 3: Wild Hunt"
+    ),
+}
+
+
+def get_non_steam_exact_title_alias(
+    game_name: str,
+) -> str:
+    normalized = normalize_non_steam_title(game_name)
+
+    return NON_STEAM_EXACT_TITLE_ALIASES.get(
+        normalized,
+        "",
     )
 
 
@@ -190,34 +243,61 @@ def page_mentions_appid(
 def search_pcgw_page(
     game_name: str,
     appid: str = "",
+    exact_only: bool = False,
 ) -> str:
     if not game_name:
         return ""
 
-    wanted = normalize_title(
-        game_name
+    wanted = (
+        normalize_non_steam_title(game_name)
+        if exact_only
+        else normalize_title(game_name)
     )
 
-    candidates = []
+    if exact_only and not wanted:
+        return ""
 
-    for query in title_search_variants(
-        game_name
-    ):
+    candidates = []
+    successful_queries = 0
+    failed_queries = 0
+
+    accepted_titles = [game_name]
+
+    if exact_only:
+        alias = get_non_steam_exact_title_alias(
+            game_name
+        )
+
+        if alias and alias not in accepted_titles:
+            accepted_titles.append(alias)
+
+    queries = (
+        accepted_titles
+        if exact_only
+        else title_search_variants(game_name)
+    )
+
+    for query in queries:
         try:
             results = get_pcgw_search_results(
                 query
             )
         except Exception:
+            failed_queries += 1
             continue
+
+        successful_queries += 1
 
         for page in results:
             if page not in candidates:
                 candidates.append(page)
 
-        # Exact normalized title always wins.
-        for page in results:
-            if normalize_title(page) == wanted:
-                return page
+        # Regular Steam fallback keeps its established behavior:
+        # the first exact normalized title wins immediately.
+        if not exact_only:
+            for page in results:
+                if normalize_title(page) == wanted:
+                    return page
 
         # Strongest general fallback:
         # the candidate page itself contains this Steam AppID.
@@ -229,8 +309,81 @@ def search_pcgw_page(
                 ):
                     return page
 
+    if (
+        exact_only
+        and (
+            successful_queries == 0
+            or failed_queries > 0
+        )
+    ):
+        raise RuntimeError(
+            "PCGamingWiki title search failed"
+        )
+
     if not candidates:
         return ""
+
+    # A Non-Steam shortcut has no public Steam AppID that can
+    # validate an approximate result. Treat similarity-only
+    # candidates as ambiguous instead of attaching potentially
+    # unrelated compatibility data.
+    if exact_only:
+        normalized_candidates = {
+            page: normalize_non_steam_title(page)
+            for page in candidates
+        }
+
+        selected = ""
+        selected_normalized = ""
+
+        # Prefer the actual shortcut title if PCGamingWiki later
+        # gains a separate page for it. Explicit aliases are only
+        # the fallback.
+        for accepted_title in accepted_titles:
+            accepted = normalize_non_steam_title(
+                accepted_title
+            )
+
+            exact_matches = [
+                page
+                for page, normalized
+                in normalized_candidates.items()
+                if normalized == accepted
+            ]
+
+            if len(exact_matches) > 1:
+                return ""
+
+            selected = (
+                exact_matches[0]
+                if exact_matches
+                else ""
+            )
+
+            if selected:
+                selected_normalized = accepted
+                break
+
+        if not selected:
+            return ""
+
+        qualified = [
+            page
+            for page, normalized
+            in normalized_candidates.items()
+            if (
+                normalized != selected_normalized
+                and normalized.startswith(
+                    selected_normalized + " "
+                )
+                and re.search(
+                    r"\([^)]*\)\s*$",
+                    page,
+                )
+            )
+        ]
+
+        return "" if qualified else selected
 
     # Conservative final fallback based on title similarity.
     ranked = sorted(
@@ -489,47 +642,78 @@ def parse_hdr(wikitext: str) -> str:
     return value or "unknown"
 
 
-def resolve(appid: str) -> dict:
+def resolve(
+    appid: str,
+    game_name: str = "",
+) -> dict:
     appid = str(appid).strip()
+    game_name = str(game_name).strip()
 
     if not re.fullmatch(
         r"\d+",
         appid,
     ):
         raise ValueError(
-            "Steam App ID must contain only digits"
+            "App ID must contain only digits"
         )
 
-    page = get_pcgw_page(appid)
+    if game_name:
+        page = search_pcgw_page(
+            game_name,
+            exact_only=True,
+        )
+    else:
+        page = get_pcgw_page(appid)
 
     if not page:
         return {
             "appid": appid,
-            "game": appid,
+            "game": game_name or appid,
             "page": "",
             "hdr": "missing",
+            **(
+                {
+                    "non_steam": True,
+                    "lookup_title": game_name,
+                }
+                if game_name
+                else {}
+            ),
         }
 
     wikitext = get_wikitext(page)
     hdr = parse_hdr(wikitext)
 
-    return {
+    result = {
         "appid": appid,
         "game": page.replace("_", " "),
         "page": page,
         "hdr": hdr,
     }
 
+    if game_name:
+        result["non_steam"] = True
+        result["lookup_title"] = game_name
+
+    return result
+
 
 def main():
-    if len(sys.argv) != 2:
+    title_mode = (
+        len(sys.argv) == 4
+        and sys.argv[1] == "--title"
+    )
+
+    if len(sys.argv) != 2 and not title_mode:
         raise SystemExit(
-            "Usage: pcgw_helper.py APPID"
+            "Usage: pcgw_helper.py APPID | "
+            "pcgw_helper.py --title APPID GAME_NAME"
         )
 
     try:
         result = resolve(
-            sys.argv[1]
+            sys.argv[2] if title_mode else sys.argv[1],
+            sys.argv[3] if title_mode else "",
         )
 
         print(

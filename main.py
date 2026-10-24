@@ -7,6 +7,7 @@ import ssl
 import shutil
 import subprocess
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 
@@ -16,6 +17,7 @@ import decky
 USER_AGENT = "HDR-Auto-Pilot (Decky Loader plugin)"
 CACHE_MAX_AGE = 30 * 24 * 60 * 60
 STEAM_HDR_CURATOR_CACHE_MAX_AGE = 7 * 24 * 60 * 60
+NON_STEAM_TITLE_MATCH_REVISION = 1
 
 DEFAULT_SETTINGS = {
     "auto_hdr_enabled": True,
@@ -25,6 +27,34 @@ DEFAULT_SETTINGS = {
     "mini_badges_home_enabled": True,
     "override_appids": [],
 }
+
+
+def _normalize_non_steam_title(title):
+    title = re.sub(
+        r"[™®©]",
+        "",
+        str(title),
+    )
+    title = unicodedata.normalize(
+        "NFKC",
+        title,
+    ).casefold()
+
+    normalized = []
+
+    for character in title:
+        category = unicodedata.category(character)
+
+        if category[0] in ("L", "M", "N"):
+            normalized.append(character)
+        else:
+            # Treat punctuation, Unicode dash variants, and all
+            # typographic whitespace as equivalent separators.
+            normalized.append(" ")
+
+    return " ".join(
+        "".join(normalized).split()
+    )
 
 
 
@@ -219,7 +249,7 @@ class Plugin:
 
         if not re.fullmatch(r"\d+", appid):
             raise ValueError(
-                "Steam App ID must contain only digits"
+                "App ID must contain only digits"
             )
 
         current = set(
@@ -542,12 +572,54 @@ class Plugin:
         cached_result.pop("cached", None)
         cached_result.pop("automatic_action", None)
 
+        if cached_result.get("non_steam") is True:
+            cached_result[
+                "title_match_revision"
+            ] = NON_STEAM_TITLE_MATCH_REVISION
+
         self.cache[appid] = {
             "timestamp": time.time(),
             "result": cached_result,
         }
 
         self._save_cache()
+
+    def _cached_matches_lookup(
+        self,
+        cached,
+        game_name,
+    ):
+        if not game_name:
+            return True
+
+        if cached.get("non_steam") is not True:
+            return False
+
+        cached_title = _normalize_non_steam_title(
+            cached.get("lookup_title", "")
+        )
+        current_title = _normalize_non_steam_title(
+            game_name
+        )
+
+        if (
+            not cached_title
+            or cached_title != current_title
+        ):
+            return False
+
+        # Negative results created before the normalized matcher
+        # may hide a valid exact or explicitly aliased PCGW page.
+        # Recheck each such entry once, without invalidating positive
+        # Non-Steam results or any regular Steam cache entry.
+        if (
+            cached.get("hdr") == "missing"
+            and cached.get("title_match_revision")
+            != NON_STEAM_TITLE_MATCH_REVISION
+        ):
+            return False
+
+        return True
 
     # ------------------------------------------------------------------
     # Automatic HDR policy
@@ -587,6 +659,15 @@ class Plugin:
                 "missing",
             )
         ).strip().lower()
+
+        # Shortcut AppIDs are local Steam identifiers and must
+        # never be interpreted as public Steam store AppIDs.
+        if result.get("non_steam") is True:
+            result.setdefault(
+                "source",
+                "PCGamingWiki",
+            )
+            return result
 
         if hdr == "true":
             result.setdefault(
@@ -691,15 +772,20 @@ class Plugin:
 
         return decorated
 
-    def _resolve_sync(self, appid):
+    def _resolve_sync(self, appid, game_name=""):
         appid = str(appid).strip()
+        game_name = (
+            ""
+            if game_name is None
+            else str(game_name).strip()
+        )
 
         if not re.fullmatch(
             r"\d+",
             appid,
         ):
             raise ValueError(
-                "Steam App ID must contain "
+                "App ID must contain "
                 "only digits"
             )
 
@@ -717,7 +803,8 @@ class Plugin:
 
         decky.logger.info(
             "PCGW lookup via system Python: "
-            f"appid={appid}"
+            f"appid={appid} "
+            f"non_steam={bool(game_name)}"
         )
 
         helper_env = os.environ.copy()
@@ -786,13 +873,23 @@ class Plugin:
         )
 
         try:
-            completed = subprocess.run(
-                [
-                    python_executable,
-                    "-I",
-                    helper,
+            helper_command = [
+                python_executable,
+                "-I",
+                helper,
+            ]
+
+            if game_name:
+                helper_command.extend([
+                    "--title",
                     appid,
-                ],
+                    game_name,
+                ])
+            else:
+                helper_command.append(appid)
+
+            completed = subprocess.run(
+                helper_command,
                 capture_output=True,
                 text=True,
                 timeout=35,
@@ -866,11 +963,23 @@ class Plugin:
     async def get_cached_hdr_info(
         self,
         appid: str,
+        game_name: str = "",
     ):
         appid = str(appid).strip()
+        game_name = (
+            ""
+            if game_name is None
+            else str(game_name).strip()
+        )
         cached = self._get_cached(appid)
 
-        if cached is None:
+        if (
+            cached is None
+            or not self._cached_matches_lookup(
+                cached,
+                game_name,
+            )
+        ):
             return None
 
         return self._decorate_result(
@@ -881,12 +990,37 @@ class Plugin:
     async def get_hdr_info(
         self,
         appid: str,
+        game_name: str = "",
     ):
         appid = str(appid).strip()
+        game_name = (
+            ""
+            if game_name is None
+            else str(game_name).strip()
+        )
+
+        lookup_titles = getattr(
+            self,
+            "_hdr_lookup_titles",
+            None,
+        )
+
+        if not isinstance(lookup_titles, dict):
+            lookup_titles = {}
+            self._hdr_lookup_titles = lookup_titles
+
+        if game_name:
+            lookup_titles[appid] = game_name
 
         cached = self._get_cached(appid)
 
-        if cached is not None:
+        if (
+            cached is not None
+            and self._cached_matches_lookup(
+                cached,
+                game_name,
+            )
+        ):
             return self._decorate_result(
                 cached,
                 True,
@@ -902,13 +1036,15 @@ class Plugin:
             inflight = {}
             self._hdr_info_inflight = inflight
 
-        task = inflight.get(appid)
+        inflight_key = (appid, game_name)
+        task = inflight.get(inflight_key)
 
         if task is None:
             async def resolve():
                 result = await asyncio.to_thread(
                     self._resolve_sync,
                     appid,
+                    game_name,
                 )
 
                 result = await asyncio.to_thread(
@@ -916,10 +1052,14 @@ class Plugin:
                     result,
                 )
 
-                self._set_cached(
-                    appid,
-                    result,
-                )
+                if (
+                    not game_name
+                    or lookup_titles.get(appid) == game_name
+                ):
+                    self._set_cached(
+                        appid,
+                        result,
+                    )
 
                 return self._decorate_result(
                     result,
@@ -927,11 +1067,11 @@ class Plugin:
                 )
 
             task = asyncio.create_task(resolve())
-            inflight[appid] = task
+            inflight[inflight_key] = task
 
             def clear_inflight(completed):
-                if inflight.get(appid) is completed:
-                    inflight.pop(appid, None)
+                if inflight.get(inflight_key) is completed:
+                    inflight.pop(inflight_key, None)
 
                 if not completed.cancelled():
                     completed.exception()

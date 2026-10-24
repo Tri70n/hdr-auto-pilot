@@ -21,7 +21,7 @@
 
 **HDR Auto Pilot** is a Decky Loader plugin for Linux-based Steam Game Mode systems that integrates HDR compatibility information and automatic HDR switching directly into the Steam library.
 
-It detects HDR support for Steam games, displays HDR status directly in the library and on game detail pages, automatically configures HDR before launch, and can restore the previous HDR state after the game exits.
+It detects HDR support for Steam and Non-Steam games, displays HDR status directly in the library and on game detail pages, automatically configures HDR before launch, and can restore the previous HDR state after the game exits.
 
 For installed games, a per-game **Override** can reverse the automatic launch decision.
 
@@ -32,9 +32,9 @@ For installed games, a per-game **Override** can reverse the automatic launch de
 - Automatic HDR switching before game launch
 - HDR status badges on Steam game detail pages
 - Compact HDR status badges directly on Steam library capsules
-- HDR information for installed and non-installed Steam games
-- Background HDR compatibility preload for the full Steam library
-- Automatic detection and preload of newly added Steam games
+- HDR information for installed and non-installed Steam games and Non-Steam shortcuts
+- Background HDR compatibility preload for the full library
+- Automatic detection and preload of newly added library games
 - PCGamingWiki as the primary HDR data source
 - Steam HDR Curator as an additional compatibility source
 - Per-game **Override** for installed titles
@@ -58,7 +58,7 @@ Unknown compatibility is handled conservatively as SDR.
 
 ### Library mini badges
 
-HDR Auto Pilot displays the detected HDR state directly on Steam library capsules for both installed and non-installed games.
+HDR Auto Pilot displays the detected HDR state directly on Steam library capsules for installed and non-installed Steam games and Non-Steam shortcuts.
 
 <p align="center">
   <img src="assets/screenshots/Library_MiniBadges.jpg" width="900" alt="HDR Auto Pilot mini badges in the Steam library">
@@ -170,6 +170,8 @@ If PCGamingWiki's direct AppID redirect fails, HDR Auto Pilot can fall back to S
 
 Fallback search accepts an exact title match first, then a candidate page mentioning the Steam AppID, and finally a sufficiently similar title. Title-based matches are not currently AppID-verified.
 
+Non-Steam shortcuts have no public Steam AppID to validate against. Their lookup therefore accepts only an exact normalized title match, including Unicode titles; missing or ambiguous matches remain **No data** rather than attaching potentially unrelated compatibility information.
+
 ### Steam HDR Curator
 
 [Steam HDR Curator](https://store.steampowered.com/curator/33286359/) is used as an additional source when PCGamingWiki reports:
@@ -238,11 +240,9 @@ It does **not** convert SDR games into HDR.
 
 ### Non-Steam games
 
-Version **0.4.20 supports regular Steam games with a valid Steam AppID only**.
+Version **1.0.0** supports games added to Steam as **Non-Steam games**. Non-Steam shortcuts participate in title-based PCGamingWiki lookup, persistent caching, detail and library mini badges, per-game Override, automatic HDR switching, and HDR state restoration.
 
-Games added to Steam as **Non-Steam games** are not currently supported. HDR compatibility lookup, PCGamingWiki links, library mini badges, and automatic HDR switching may therefore be unavailable or incomplete for these entries.
-
-Full Non-Steam game support is planned as a single, end-to-end development goal for version **0.4.22**.
+Because Non-Steam shortcuts do not have public Steam AppIDs, lookup requires an exact normalized title match. Missing or ambiguous matches remain **No data** and default to SDR unless Override is enabled.
 
 ### Platform compatibility
 
