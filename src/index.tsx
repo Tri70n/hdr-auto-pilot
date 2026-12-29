@@ -614,20 +614,68 @@ function getFrontendHdrInfoForApp(
 
 type HdrRestoreContext = {
   appid: string;
-  previousHdr: boolean;
+  desired: boolean;
+  // Launch order; the most recent running game decides the HDR state.
+  order: number;
 };
 
 
 let hdrWriteQueue: Promise<void> = Promise.resolve();
 let hdrSessionBaseline: boolean | null = null;
 
-function enqueueHdrWrite(work: () => Promise<void>): Promise<void> {
-  const task = hdrWriteQueue.then(work);
+const HDR_OPERATION_TIMEOUT_MS = 5000;
+const HDR_MAX_SETTLE_FAILURES = 5;
+// Unchanged one-second samples before Steam's reported state is trusted.
+const HDR_STABLE_SAMPLES = 3;
+
+// The newest requested value, and the value Steam last acknowledged.
+let hdrWriteRevision = 0;
+let hdrLastRequested: boolean | null = null;
+let hdrLastConfirmed: boolean | null = null;
+let hdrSettleFailures = 0;
+let hdrSettleRetryQueued = false;
+let hdrLaunchOrder = 0;
+
+// Queued and asynchronous work belongs to the runtime that created it.
+let hdrRuntimeStopped = false;
+let hdrRuntimeEpoch = 0;
+
+type HdrRuntimeCheck = () => boolean;
+
+class HdrTimeoutError extends Error {}
+
+function withHdrTimeout<T>(work: Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(
+      () => reject(new HdrTimeoutError("HDR operation timed out")),
+      HDR_OPERATION_TIMEOUT_MS
+    );
+    work.then(resolve, reject).finally(() => window.clearTimeout(timer));
+  });
+}
+
+function enqueueHdrWrite(
+  work: (isCurrent: HdrRuntimeCheck) => Promise<void>
+): Promise<void> {
+  if (hdrRuntimeStopped) return Promise.resolve();
+
+  const epoch = hdrRuntimeEpoch;
+  const isCurrent = () => epoch === hdrRuntimeEpoch;
+  const task = hdrWriteQueue.then(async () => {
+    if (isCurrent()) await work(isCurrent);
+  });
   hdrWriteQueue = task.catch((e) => { console.error("Decky HDR: queued write failed", e); });
   return task;
 }
 
 const hdrRestoreContexts =
+  new Map<string, HdrRestoreContext>();
+
+/*
+ * Sessions that ended without a confirmed exit. They no longer hold back a
+ * restore, but resume if Steam reports the game as running after all.
+ */
+const hdrDormantContexts =
   new Map<string, HdrRestoreContext>();
 
 const pendingHdrLaunches =
@@ -648,6 +696,66 @@ function getCurrentSteamHdrState():
 }
 
 
+/*
+ * Steam updates its settings store some time after a write. These samples
+ * tell such a delayed update apart from a change made by the user.
+ */
+let hdrSampledState: boolean | null = null;
+let hdrStateSamples = 0;
+let hdrWriteInFlight = false;
+let hdrDifferedFromRequest = false;
+let hdrRequestObserved = false;
+
+function observeHdrState(isSample = false): boolean | null {
+  const state = getCurrentSteamHdrState();
+
+  if (state !== hdrSampledState) {
+    hdrSampledState = state;
+    hdrStateSamples = 0;
+  }
+  // Until Steam has processed a write, the old value proves nothing.
+  if (isSample && !hdrWriteInFlight) hdrStateSamples += 1;
+
+  if (state !== null && hdrLastRequested !== null) {
+    if (state !== hdrLastRequested) {
+      hdrDifferedFromRequest = true;
+    } else if (
+      hdrDifferedFromRequest ||
+      hdrStateSamples >= HDR_STABLE_SAMPLES
+    ) {
+      hdrRequestObserved = true;
+    }
+  }
+
+  return state;
+}
+
+function noteHdrRequest(enabled: boolean) {
+  hdrLastRequested = enabled;
+  hdrLastConfirmed = null;
+  hdrSampledState = getCurrentSteamHdrState();
+  hdrStateSamples = 0;
+  hdrDifferedFromRequest = false;
+  hdrRequestObserved = false;
+  observeHdrState();
+}
+
+function isHdrStateReliable(): boolean {
+  return hdrRequestObserved || hdrStateSamples >= HDR_STABLE_SAMPLES;
+}
+
+function captureHdrBaseline() {
+  // Later overlapping games only see a value written by this plugin.
+  if (hdrSessionBaseline !== null || hdrRestoreContexts.size) return;
+
+  const state = observeHdrState();
+
+  // The store may still show the value from before the last write.
+  hdrSessionBaseline =
+    hdrLastConfirmed !== null && !isHdrStateReliable()
+      ? hdrLastConfirmed
+      : state;
+}
 
 
 async function refreshRuntimeHdrSettings() {
@@ -727,9 +835,66 @@ function findHdrSetter(): ((value: boolean) => any) | null {
 async function setSteamHdrPluginLevel(enabled: boolean): Promise<any> {
   const set = findHdrSetter();
   if (!set) throw new Error("Steam client-setting setter unavailable");
-  const result = await set(enabled);
-  if (result === false) throw new Error("Steam rejected the HDR setting");
-  return result;
+
+  const revision = ++hdrWriteRevision;
+  noteHdrRequest(enabled);
+
+  let work: Promise<any> | undefined;
+  hdrWriteInFlight = true;
+
+  try {
+    work = Promise.resolve(set(enabled));
+    const result = await withHdrTimeout(work);
+    if (result === false) throw new Error("Steam rejected the HDR setting");
+    hdrLastConfirmed = enabled;
+    observeHdrState();
+    return result;
+  } catch (e) {
+    if (e instanceof HdrTimeoutError) {
+      // A timeout does not cancel the Steam call; it may still take effect.
+      const settled = () => handleLateHdrWrite(revision, enabled);
+      void work?.then((result) => {
+        if (result !== false) settled();
+      }, settled);
+    }
+    throw e;
+  } finally {
+    hdrWriteInFlight = false;
+  }
+}
+
+/*
+ * A timed-out write that completes after a newer request may have
+ * overwritten it. Request the newest value again in that case.
+ */
+function handleLateHdrWrite(revision: number, enabled: boolean) {
+  if (
+    revision === hdrWriteRevision ||
+    hdrLastRequested === null ||
+    enabled === hdrLastRequested
+  ) {
+    return;
+  }
+
+  /*
+   * The newest request had visibly taken effect and the state was changed
+   * long before this call completed: that was the user, not this write.
+   */
+  if (
+    observeHdrState() === enabled &&
+    hdrRequestObserved &&
+    hdrStateSamples >= HDR_STABLE_SAMPLES
+  ) {
+    return;
+  }
+
+  const newestRevision = hdrWriteRevision;
+  console.warn("Decky HDR: late HDR write superseded", enabled);
+
+  void enqueueHdrWrite(async () => {
+    if (hdrWriteRevision !== newestRevision) return;
+    await setSteamHdrPluginLevel(!enabled);
+  }).catch(() => {});
 }
 
 
@@ -740,6 +905,11 @@ async function applyCachedHdrForLaunch(
   appid: string,
   gameName = ""
 ) {
+  if (hdrRuntimeStopped) return;
+
+  // A new START replaces whatever is known about an earlier session.
+  hdrDormantContexts.delete(appid);
+
   if (!runtimeAutoHdrEnabled) {
     console.log(
       "Decky HDR: launch HDR informational only",
@@ -760,6 +930,10 @@ async function applyCachedHdrForLaunch(
     return;
   }
 
+  // A new launch must not inherit exit evidence from an earlier session.
+  forgetHdrEvidence(appid);
+  hdrSettleFailures = 0;
+
   const launchToken = Symbol(appid);
   pendingHdrLaunches.set(
     appid,
@@ -779,12 +953,14 @@ async function applyCachedHdrForLaunch(
     let cached: HdrInfo | null = null;
 
     try {
-      cached = gameName
-        ? await getCachedHdrInfo(
-            appid,
-            gameName
-          )
-        : await getCachedHdrInfo(appid);
+      cached = await withHdrTimeout(
+        gameName
+          ? getCachedHdrInfo(
+              appid,
+              gameName
+            )
+          : getCachedHdrInfo(appid)
+      );
 
     } catch (e) {
       console.warn(
@@ -802,7 +978,7 @@ async function applyCachedHdrForLaunch(
         pendingHdrLaunches.get(appid) === launchToken
       ) {
         pendingHdrLaunches.delete(appid);
-        void enqueueHdrWrite(() => restoreHdrIfIdle(appid));
+        void enqueueHdrWrite((isCurrent) => settleHdrSession(appid, isCurrent));
       }
       return;
     }
@@ -834,27 +1010,19 @@ async function applyCachedHdrForLaunch(
     }
   }
 
-  return enqueueHdrWrite(async () => {
+  return enqueueHdrWrite(async (isCurrent) => {
     if (pendingHdrLaunches.get(appid) !== launchToken) return;
     if (!runtimeAutoHdrEnabled) {
       pendingHdrLaunches.delete(appid);
-      await restoreHdrIfIdle(appid);
+      await settleHdrSession(appid, isCurrent);
       return;
     }
   pendingHdrLaunches.delete(appid);
 
-  if (hdrSessionBaseline === null) hdrSessionBaseline = getCurrentSteamHdrState();
+  captureHdrBaseline();
   const previousHdr = hdrSessionBaseline;
 
   if (previousHdr !== null) {
-    hdrRestoreContexts.set(
-      appid,
-      {
-        appid,
-        previousHdr,
-      }
-    );
-
     console.log(
       "Decky HDR: previous HDR state captured",
       appid,
@@ -883,6 +1051,12 @@ async function applyCachedHdrForLaunch(
     hdrOverride
       ? !automaticDesired
       : automaticDesired;
+
+  hdrRestoreContexts.set(appid, {
+    appid,
+    desired,
+    order: ++hdrLaunchOrder,
+  });
 
   console.log(
     "Decky HDR: FIRST START HDR decision",
@@ -923,27 +1097,114 @@ async function applyCachedHdrForLaunch(
 
 
 
-async function restoreHdrIfIdle(appid: string) {
-  if (hdrSessionBaseline === null || hdrRestoreContexts.size || pendingHdrLaunches.size) return;
+function getActiveHdrContext(): HdrRestoreContext | undefined {
+  let active: HdrRestoreContext | undefined;
+
+  for (const context of hdrRestoreContexts.values()) {
+    if (!active || context.order > active.order) active = context;
+  }
+
+  return active;
+}
+
+/*
+ * Apply the value the remaining sessions need: that of the most recent
+ * active game or, after the last exit, the original state.
+ */
+async function settleHdrSession(
+  appid: string,
+  isCurrent: HdrRuntimeCheck
+) {
+  if (pendingHdrLaunches.size) return;
+
+  const active = getActiveHdrContext();
+  const target = active ? active.desired : hdrSessionBaseline;
+
+  if (target === null || (active && hdrLastConfirmed === target)) {
+    hdrSettleFailures = 0;
+    return;
+  }
+
   try {
-    const settings = await getSettings();
-    if (hdrRestoreContexts.size || pendingHdrLaunches.size) return;
-    if (!settings.restore_previous_hdr_state) {
-      hdrSessionBaseline = null;
-      return;
+    const settings = await withHdrTimeout(getSettings());
+    if (!isCurrent() || pendingHdrLaunches.size) return;
+
+    if (settings.restore_previous_hdr_state) {
+      if (hdrSettleFailures && observeHdrState() === target) {
+        // Reached without us, by the user or by a late write. Do not write
+        // again, but wait until this is not just an outdated store value.
+        if (!isHdrStateReliable()) return;
+      } else {
+        await setSteamHdrPluginLevel(target);
+      }
+      console.log("Decky HDR: HDR state restored", appid, target);
     }
-    await setSteamHdrPluginLevel(hdrSessionBaseline);
-    hdrSessionBaseline = null;
-    console.log("Decky HDR: HDR state restored", appid);
+
+    if (!active) hdrSessionBaseline = null;
+    hdrSettleFailures = 0;
   } catch (e) {
     console.error("Decky HDR: HDR restore failed", appid, e);
+    hdrSettleFailures += 1;
+
+    if (hdrSettleFailures >= HDR_MAX_SETTLE_FAILURES) {
+      // Never apply an outdated baseline to a much later session.
+      if (!active) hdrSessionBaseline = null;
+      hdrSettleFailures = 0;
+      console.error("Decky HDR: HDR restore abandoned", appid);
+    }
   }
 }
 
+function retryHdrSettle() {
+  if (!hdrSettleFailures || hdrSettleRetryQueued) return;
+
+  hdrSettleRetryQueued = true;
+  void enqueueHdrWrite(async (isCurrent) => {
+    try {
+      if (hdrSettleFailures) await settleHdrSession("retry", isCurrent);
+    } finally {
+      hdrSettleRetryQueued = false;
+    }
+  });
+}
+
 async function restoreHdrAfterGameExit(appid: string) {
-  return enqueueHdrWrite(async () => {
+  return enqueueHdrWrite(async (isCurrent) => {
     hdrRestoreContexts.delete(appid);
-    await restoreHdrIfIdle(appid);
+    hdrDormantContexts.delete(appid);
+    forgetHdrEvidence(appid);
+    await settleHdrSession(appid, isCurrent);
+  });
+}
+
+// Steam stopped listing the game, but did not report its exit.
+function suspendHdrSession(context: HdrRestoreContext) {
+  const { appid } = context;
+
+  void enqueueHdrWrite(async (isCurrent) => {
+    // A relaunch may have replaced the session in the meantime.
+    if (hdrRestoreContexts.get(appid) !== context) return;
+
+    hdrRestoreContexts.delete(appid);
+    hdrDormantContexts.set(appid, context);
+    forgetHdrEvidence(appid);
+    await settleHdrSession(appid, isCurrent);
+  });
+}
+
+function resumeHdrSession(appid: string, listed: boolean) {
+  void enqueueHdrWrite(async (isCurrent) => {
+    const context = hdrDormantContexts.get(appid);
+    if (!context) return;
+
+    hdrDormantContexts.delete(appid);
+    if (!runtimeAutoHdrEnabled) return;
+
+    captureHdrBaseline();
+    hdrRestoreContexts.set(appid, context);
+    if (listed) hdrSeenRunning.add(appid);
+    console.log("Decky HDR: session resumed", appid);
+    await settleHdrSession(appid, isCurrent);
   });
 }
 
@@ -972,6 +1233,18 @@ function handleAppLifetimeNotification(
     running
   );
 
+  if (running === true) {
+    if (hdrDormantContexts.has(appid)) resumeHdrSession(appid, false);
+
+    if (
+      pendingHdrLaunches.has(appid) ||
+      hdrRestoreContexts.has(appid) ||
+      hdrDormantContexts.has(appid)
+    ) {
+      hdrLifetimeRunning.add(appid);
+    }
+  }
+
   if (running === false) {
     pendingHdrLaunches.delete(appid);
 
@@ -989,6 +1262,7 @@ type SteamLaunchCycle = {
   nonSteam: boolean;
   firstStartArgs: any[];
   launchActionEnded: boolean;
+  missingChecks: number;
 };
 
 
@@ -1091,6 +1365,7 @@ function beginSteamLaunchCycle(
           eventArgs
         ),
       launchActionEnded: false,
+      missingChecks: 0,
     };
 
     console.warn(
@@ -1110,6 +1385,7 @@ function beginSteamLaunchCycle(
         eventArgs
       ),
     launchActionEnded: false,
+    missingChecks: 0,
   };
 
   steamActiveLaunchCycle = cycle;
@@ -1185,38 +1461,119 @@ function disposeSteamRegistration(
 
 let hdrExitWatchdog: number | undefined;
 const hdrSeenRunning = new Set<string>();
-const hdrMissingChecks = new Map<string, number>();
+const hdrLifetimeRunning = new Set<string>();
 
-function pollHdrRunningApps() {
+type HdrMissingChecks = {
+  consecutive: number;
+  total: number;
+  claimed: number;
+};
+
+const hdrMissingChecks = new Map<string, HdrMissingChecks>();
+
+// One-second checks without the game before its session is suspended.
+const HDR_EXIT_MISSES = 3;
+const HDR_NEVER_STARTED_MISSES = 60;
+// Steam still claims a launch or a running game that it does not list.
+const HDR_UNCONFIRMED_MISSES = 300;
+
+function forgetHdrEvidence(appid: string) {
+  hdrSeenRunning.delete(appid);
+  hdrMissingChecks.delete(appid);
+  hdrLifetimeRunning.delete(appid);
+}
+
+function isHdrLaunchInProgress(appid: string): boolean {
+  return (
+    steamActiveLaunchCycle?.appid === appid &&
+    !steamActiveLaunchCycle.launchActionEnded
+  );
+}
+
+/*
+ * AppIDs Steam lists as launching or running. The list is incomplete while
+ * Steam cannot provide it; a missing game then proves nothing.
+ */
+function readRunningAppIds(): { ids: Set<string>; complete: boolean } {
   try {
     const running = (window as any).SteamUIStore?.RunningApps;
-    if (!Array.isArray(running)) return;
-    if (running.some((app: any) => app?.appid == null)) return;
-    const ids = new Set(running.map((app: any) => String(app.appid)));
-    for (const appid of hdrSeenRunning) {
-      if (!hdrRestoreContexts.has(appid)) {
-        hdrSeenRunning.delete(appid);
-        hdrMissingChecks.delete(appid);
-      }
-    }
-    for (const appid of hdrRestoreContexts.keys()) {
-      if (ids.has(appid)) {
-        hdrSeenRunning.add(appid);
-        hdrMissingChecks.delete(appid);
-      } else if (hdrSeenRunning.has(appid)) {
-        const misses = (hdrMissingChecks.get(appid) ?? 0) + 1;
-        hdrMissingChecks.set(appid, misses);
-        if (misses >= 3) {
-          hdrSeenRunning.delete(appid);
-          hdrMissingChecks.delete(appid);
-          console.log("Decky HDR: watchdog detected game exit", appid);
-          handleAppLifetimeNotification({ unAppID: appid, bRunning: false });
-        }
-      }
+
+    if (Array.isArray(running)) {
+      const valid = running.filter((app: any) => app?.appid != null);
+
+      return {
+        ids: new Set(valid.map((app: any) => String(app.appid))),
+        complete: valid.length === running.length,
+      };
     }
   } catch (e) {
     console.warn("Decky HDR: running apps check failed", e);
   }
+
+  return { ids: new Set(), complete: false };
+}
+
+function hasHdrSessionEnded(appid: string): boolean {
+  const checks = hdrMissingChecks.get(appid) ??
+    { consecutive: 0, total: 0, claimed: 0 };
+  hdrMissingChecks.set(appid, checks);
+
+  if (hdrSeenRunning.has(appid)) {
+    checks.consecutive += 1;
+    checks.total += 1;
+
+    // The total also ends sessions whose list keeps failing in between.
+    return checks.consecutive >= HDR_EXIT_MISSES ||
+      checks.total >= HDR_NEVER_STARTED_MISSES;
+  }
+
+  if (isHdrLaunchInProgress(appid) || hdrLifetimeRunning.has(appid)) {
+    checks.claimed += 1;
+    return checks.claimed >= HDR_UNCONFIRMED_MISSES;
+  }
+
+  checks.total += 1;
+  return checks.total >= HDR_NEVER_STARTED_MISSES;
+}
+
+// Without its END event a launch action would block every later START.
+function expireSteamLaunchCycle(ids: Set<string>) {
+  const cycle = steamActiveLaunchCycle;
+  if (!cycle || cycle.launchActionEnded) return;
+
+  cycle.missingChecks = ids.has(cycle.appid) ? 0 : cycle.missingChecks + 1;
+  if (cycle.missingChecks >= HDR_UNCONFIRMED_MISSES) {
+    finishSteamLaunchAction();
+  }
+}
+
+function pollHdrRunningApps() {
+  observeHdrState(true);
+  retryHdrSettle();
+
+  const { ids, complete } = readRunningAppIds();
+
+  for (const appid of hdrDormantContexts.keys()) {
+    if (ids.has(appid)) resumeHdrSession(appid, true);
+  }
+
+  for (const [appid, context] of hdrRestoreContexts) {
+    // A queued relaunch replaces this session.
+    if (pendingHdrLaunches.has(appid)) continue;
+
+    if (ids.has(appid)) {
+      hdrSeenRunning.add(appid);
+      hdrMissingChecks.delete(appid);
+    } else if (!complete) {
+      const checks = hdrMissingChecks.get(appid);
+      if (checks) checks.consecutive = 0;
+    } else if (hasHdrSessionEnded(appid)) {
+      console.log("Decky HDR: watchdog detected game exit", appid);
+      suspendHdrSession(context);
+    }
+  }
+
+  if (complete) expireSteamLaunchCycle(ids);
 }
 
 function startSteamLaunchRuntime() {
@@ -1225,6 +1582,7 @@ function startSteamLaunchRuntime() {
   }
 
   steamLaunchRuntimeStarted = true;
+  hdrRuntimeStopped = false;
   hdrExitWatchdog = window.setInterval(pollHdrRunningApps, 1000);
 
   const steamClient =
@@ -1370,8 +1728,19 @@ function startSteamLaunchRuntime() {
 function stopSteamLaunchRuntime() {
   if (hdrExitWatchdog !== undefined) window.clearInterval(hdrExitWatchdog);
   hdrExitWatchdog = undefined;
+  hdrRuntimeStopped = true;
+  hdrRuntimeEpoch += 1;
+  hdrSessionBaseline = null;
+  hdrLastRequested = null;
+  hdrLastConfirmed = null;
+  hdrSettleFailures = 0;
+  hdrSettleRetryQueued = false;
+  hdrRestoreContexts.clear();
+  hdrDormantContexts.clear();
+  hdrLifetimeRunning.clear();
   hdrSeenRunning.clear();
   hdrMissingChecks.clear();
+  steamActiveLaunchCycle = null;
   for (
     const registration of
     steamLaunchRegistrations
