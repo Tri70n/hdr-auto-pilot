@@ -1,0 +1,957 @@
+diff --git a/src/index.tsx b/src/index.tsx
+index dd3287a..307643c 100755
+--- a/src/index.tsx
++++ b/src/index.tsx
+@@ -614,13 +614,36 @@ function getFrontendHdrInfoForApp(
+ 
+ type HdrRestoreContext = {
+   appid: string;
+-  previousHdr: boolean;
++  desired: boolean;
+ };
+ 
+ 
+ let hdrWriteQueue: Promise<void> = Promise.resolve();
+ let hdrSessionBaseline: boolean | null = null;
+ 
++const HDR_OPERATION_TIMEOUT_MS = 5000;
++const HDR_MAX_SETTLE_FAILURES = 5;
++
++// The newest requested value, and the value Steam last acknowledged.
++let hdrWriteRevision = 0;
++let hdrLastRequested: boolean | null = null;
++let hdrLastConfirmed: boolean | null = null;
++let hdrRuntimeStopped = false;
++let hdrSettleFailures = 0;
++let hdrSettleRetryQueued = false;
++
++class HdrTimeoutError extends Error {}
++
++function withHdrTimeout<T>(work: Promise<T>): Promise<T> {
++  return new Promise<T>((resolve, reject) => {
++    const timer = window.setTimeout(
++      () => reject(new HdrTimeoutError("HDR operation timed out")),
++      HDR_OPERATION_TIMEOUT_MS
++    );
++    work.then(resolve, reject).finally(() => window.clearTimeout(timer));
++  });
++}
++
+ function enqueueHdrWrite(work: () => Promise<void>): Promise<void> {
+   const task = hdrWriteQueue.then(work);
+   hdrWriteQueue = task.catch((e) => { console.error("Decky HDR: queued write failed", e); });
+@@ -727,9 +750,56 @@ function findHdrSetter(): ((value: boolean) => any) | null {
+ async function setSteamHdrPluginLevel(enabled: boolean): Promise<any> {
+   const set = findHdrSetter();
+   if (!set) throw new Error("Steam client-setting setter unavailable");
+-  const result = await set(enabled);
+-  if (result === false) throw new Error("Steam rejected the HDR setting");
+-  return result;
++
++  const revision = ++hdrWriteRevision;
++  hdrLastRequested = enabled;
++  hdrLastConfirmed = null;
++
++  const work = Promise.resolve(set(enabled));
++
++  try {
++    const result = await withHdrTimeout(work);
++    if (result === false) throw new Error("Steam rejected the HDR setting");
++    hdrLastConfirmed = enabled;
++    return result;
++  } catch (e) {
++    if (e instanceof HdrTimeoutError) {
++      // A timeout does not cancel the Steam call; it may still take effect.
++      const settled = () => handleLateHdrWrite(revision, enabled);
++      void work.then((result) => {
++        if (result !== false) settled();
++      }, settled);
++    }
++    throw e;
++  }
++}
++
++/*
++ * A timed-out write that completes after a newer request may have
++ * overwritten it. Request the newest value again in that case.
++ */
++function handleLateHdrWrite(revision: number, enabled: boolean) {
++  if (
++    hdrRuntimeStopped ||
++    revision === hdrWriteRevision ||
++    enabled === hdrLastRequested
++  ) {
++    return;
++  }
++
++  const newestRevision = hdrWriteRevision;
++  console.warn("Decky HDR: late HDR write superseded", enabled);
++
++  void enqueueHdrWrite(async () => {
++    if (
++      hdrRuntimeStopped ||
++      hdrWriteRevision !== newestRevision ||
++      hdrLastRequested === null
++    ) {
++      return;
++    }
++    await setSteamHdrPluginLevel(hdrLastRequested);
++  }).catch(() => {});
+ }
+ 
+ 
+@@ -760,6 +830,12 @@ async function applyCachedHdrForLaunch(
+     return;
+   }
+ 
++  // A new launch must not inherit exit evidence from an earlier session.
++  hdrSeenRunning.delete(appid);
++  hdrMissingChecks.delete(appid);
++  hdrLifetimeRunning.delete(appid);
++  hdrSettleFailures = 0;
++
+   const launchToken = Symbol(appid);
+   pendingHdrLaunches.set(
+     appid,
+@@ -802,7 +878,7 @@ async function applyCachedHdrForLaunch(
+         pendingHdrLaunches.get(appid) === launchToken
+       ) {
+         pendingHdrLaunches.delete(appid);
+-        void enqueueHdrWrite(() => restoreHdrIfIdle(appid));
++        void enqueueHdrWrite(() => settleHdrSession(appid));
+       }
+       return;
+     }
+@@ -838,23 +914,18 @@ async function applyCachedHdrForLaunch(
+     if (pendingHdrLaunches.get(appid) !== launchToken) return;
+     if (!runtimeAutoHdrEnabled) {
+       pendingHdrLaunches.delete(appid);
+-      await restoreHdrIfIdle(appid);
++      await settleHdrSession(appid);
+       return;
+     }
+   pendingHdrLaunches.delete(appid);
+ 
+-  if (hdrSessionBaseline === null) hdrSessionBaseline = getCurrentSteamHdrState();
++  // Later overlapping games only see a value written by this plugin.
++  if (hdrSessionBaseline === null && hdrRestoreContexts.size === 0) {
++    hdrSessionBaseline = getCurrentSteamHdrState();
++  }
+   const previousHdr = hdrSessionBaseline;
+ 
+   if (previousHdr !== null) {
+-    hdrRestoreContexts.set(
+-      appid,
+-      {
+-        appid,
+-        previousHdr,
+-      }
+-    );
+-
+     console.log(
+       "Decky HDR: previous HDR state captured",
+       appid,
+@@ -884,6 +955,10 @@ async function applyCachedHdrForLaunch(
+       ? !automaticDesired
+       : automaticDesired;
+ 
++  // Re-insert so that the last entry is always the most recent launch.
++  hdrRestoreContexts.delete(appid);
++  hdrRestoreContexts.set(appid, { appid, desired });
++
+   console.log(
+     "Decky HDR: FIRST START HDR decision",
+     {
+@@ -923,27 +998,62 @@ async function applyCachedHdrForLaunch(
+ 
+ 
+ 
+-async function restoreHdrIfIdle(appid: string) {
+-  if (hdrSessionBaseline === null || hdrRestoreContexts.size || pendingHdrLaunches.size) return;
++/*
++ * Apply the value the remaining sessions need: that of the most recent
++ * active game or, after the last exit, the original state.
++ */
++async function settleHdrSession(appid: string) {
++  if (pendingHdrLaunches.size) return;
++
++  const active = Array.from(hdrRestoreContexts.values()).pop();
++
++  if (active ? hdrLastConfirmed === active.desired : hdrSessionBaseline === null) {
++    hdrSettleFailures = 0;
++    return;
++  }
++
+   try {
+-    const settings = await getSettings();
+-    if (hdrRestoreContexts.size || pendingHdrLaunches.size) return;
+-    if (!settings.restore_previous_hdr_state) {
+-      hdrSessionBaseline = null;
+-      return;
++    const settings = await withHdrTimeout(getSettings());
++    if (pendingHdrLaunches.size) return;
++
++    if (settings.restore_previous_hdr_state) {
++      const target = active ? active.desired : hdrSessionBaseline;
++      if (target !== null) await setSteamHdrPluginLevel(target);
++      console.log("Decky HDR: HDR state restored", appid, target);
+     }
+-    await setSteamHdrPluginLevel(hdrSessionBaseline);
+-    hdrSessionBaseline = null;
+-    console.log("Decky HDR: HDR state restored", appid);
++
++    if (!active) hdrSessionBaseline = null;
++    hdrSettleFailures = 0;
+   } catch (e) {
+     console.error("Decky HDR: HDR restore failed", appid, e);
++    hdrSettleFailures += 1;
++
++    if (hdrSettleFailures >= HDR_MAX_SETTLE_FAILURES) {
++      // Never apply an outdated baseline to a much later session.
++      if (!active) hdrSessionBaseline = null;
++      hdrSettleFailures = 0;
++      console.error("Decky HDR: HDR restore abandoned", appid);
++    }
+   }
+ }
+ 
++function retryHdrSettle() {
++  if (!hdrSettleFailures || hdrSettleRetryQueued) return;
++
++  hdrSettleRetryQueued = true;
++  void enqueueHdrWrite(async () => {
++    try {
++      if (hdrSettleFailures) await settleHdrSession("retry");
++    } finally {
++      hdrSettleRetryQueued = false;
++    }
++  });
++}
++
+ async function restoreHdrAfterGameExit(appid: string) {
+   return enqueueHdrWrite(async () => {
+     hdrRestoreContexts.delete(appid);
+-    await restoreHdrIfIdle(appid);
++    await settleHdrSession(appid);
+   });
+ }
+ 
+@@ -972,8 +1082,13 @@ function handleAppLifetimeNotification(
+     running
+   );
+ 
++  if (running === true) {
++    hdrLifetimeRunning.add(appid);
++  }
++
+   if (running === false) {
+     pendingHdrLaunches.delete(appid);
++    hdrLifetimeRunning.delete(appid);
+ 
+     void restoreHdrAfterGameExit(
+       appid
+@@ -1186,8 +1301,23 @@ function disposeSteamRegistration(
+ let hdrExitWatchdog: number | undefined;
+ const hdrSeenRunning = new Set<string>();
+ const hdrMissingChecks = new Map<string, number>();
++const hdrLifetimeRunning = new Set<string>();
++
++// Consecutive one-second checks before a session counts as ended.
++const HDR_EXIT_MISSES = 3;
++const HDR_NEVER_STARTED_MISSES = 60;
++
++function isHdrLaunchInProgress(appid: string): boolean {
++  return (
++    pendingHdrLaunches.has(appid) ||
++    (steamActiveLaunchCycle?.appid === appid &&
++      !steamActiveLaunchCycle.launchActionEnded)
++  );
++}
+ 
+ function pollHdrRunningApps() {
++  retryHdrSettle();
++
+   try {
+     const running = (window as any).SteamUIStore?.RunningApps;
+     if (!Array.isArray(running)) return;
+@@ -1200,13 +1330,20 @@ function pollHdrRunningApps() {
+       }
+     }
+     for (const appid of hdrRestoreContexts.keys()) {
++      const seen = hdrSeenRunning.has(appid);
+       if (ids.has(appid)) {
+         hdrSeenRunning.add(appid);
+         hdrMissingChecks.delete(appid);
+-      } else if (hdrSeenRunning.has(appid)) {
++      } else if (
++        seen
++          ? !pendingHdrLaunches.has(appid)
++          // A launch may take long (updates, shaders), and a game that Steam
++          // reported as running may be missing from RunningApps.
++          : !isHdrLaunchInProgress(appid) && !hdrLifetimeRunning.has(appid)
++      ) {
+         const misses = (hdrMissingChecks.get(appid) ?? 0) + 1;
+         hdrMissingChecks.set(appid, misses);
+-        if (misses >= 3) {
++        if (misses >= (seen ? HDR_EXIT_MISSES : HDR_NEVER_STARTED_MISSES)) {
+           hdrSeenRunning.delete(appid);
+           hdrMissingChecks.delete(appid);
+           console.log("Decky HDR: watchdog detected game exit", appid);
+@@ -1225,6 +1362,7 @@ function startSteamLaunchRuntime() {
+   }
+ 
+   steamLaunchRuntimeStarted = true;
++  hdrRuntimeStopped = false;
+   hdrExitWatchdog = window.setInterval(pollHdrRunningApps, 1000);
+ 
+   const steamClient =
+@@ -1370,6 +1508,9 @@ function startSteamLaunchRuntime() {
+ function stopSteamLaunchRuntime() {
+   if (hdrExitWatchdog !== undefined) window.clearInterval(hdrExitWatchdog);
+   hdrExitWatchdog = undefined;
++  hdrRuntimeStopped = true;
++  hdrSettleFailures = 0;
++  hdrLifetimeRunning.clear();
+   hdrSeenRunning.clear();
+   hdrMissingChecks.clear();
+   for (
+diff --git a/tests/auto-hdr-toggle.test.mjs b/tests/auto-hdr-toggle.test.mjs
+index f2f3b9d..ac03bc2 100644
+--- a/tests/auto-hdr-toggle.test.mjs
++++ b/tests/auto-hdr-toggle.test.mjs
+@@ -10,7 +10,7 @@ const source = readFileSync(new URL("../src/index.tsx", import.meta.url), "utf8"
+ const compiled = ts.transpileModule(`${source}
+   export const toggleTest = {
+     Content, refreshRuntimeHdrSettings, applyCachedHdrForLaunch,
+-    handleAppLifetimeNotification, stopSteamLaunchRuntime, pcgwLaunchCache, pollHdrRunningApps,
++    handleAppLifetimeNotification, stopSteamLaunchRuntime, pcgwLaunchCache, pollHdrRunningApps, finishSteamLaunchAction,
+     resolveSteamLaunchIdentity, getHdrAllSteamLibraryIds,
+     getHdrMiniBadgeAppId, getHdrInfoForApp,
+     getFrontendHdrInfoForApp, getSteamSettingSetter,
+@@ -106,7 +106,7 @@ function findToggle(node, title) {
+ function createHarness(initialEnabled, initialRuntimeRead, options = {}) {
+   let persisted = {
+     auto_hdr_enabled: initialEnabled,
+-    restore_previous_hdr_state: true,
++    restore_previous_hdr_state: options.restorePrevious ?? true,
+     mini_badges_enabled: true,
+     mini_badges_library_enabled: false,
+     mini_badges_home_enabled: true,
+@@ -130,6 +130,11 @@ function createHarness(initialEnabled, initialRuntimeRead, options = {}) {
+   let effects = [];
+   let cleanups = [];
+   const mutationObservers = [];
++  const intervals = new Map();
++  const hdrTimeouts = new Map();
++  let nextTimerId = 1;
++  let writeBehavior;
++  let settingsBehavior;
+ 
+   const react = {
+     useState(initial) {
+@@ -200,6 +205,7 @@ function createHarness(initialEnabled, initialRuntimeRead, options = {}) {
+         }
+         if (name === "get_settings") {
+           reads += 1;
++          if (settingsBehavior) return settingsBehavior({ ...persisted });
+           if (reads === 2 && options.restoreReadDeferred) return options.restoreReadDeferred.promise;
+           return reads === 1 && initialRuntimeRead
+             ? initialRuntimeRead.promise
+@@ -256,7 +262,9 @@ function createHarness(initialEnabled, initialRuntimeRead, options = {}) {
+     qt(setting, enabled) {
+       // SteamClient.Settings.SetSetting
+       hdrWrites.push([setting, enabled]);
+-      if (options.trackHdrState) context.window.settingsStore.clientSettings.gamescope_hdr_enabled = enabled;
++      const apply = () => { context.window.settingsStore.clientSettings.gamescope_hdr_enabled = enabled; };
++      if (writeBehavior) return writeBehavior(enabled, apply);
++      if (options.trackHdrState) apply();
+     },
+   };
+   const webpackFactories =
+@@ -303,12 +311,20 @@ function createHarness(initialEnabled, initialRuntimeRead, options = {}) {
+       SteamClient: steamClient,
+       appStore: options.appStore,
+       location: { pathname: "/routes/library/home" },
+-      setInterval: () => 1,
+-      clearInterval() {},
+-      setTimeout: (callback) => {
+-        callback();
+-        return 1;
++      setInterval: (callback, delay) => {
++        const id = nextTimerId++;
++        intervals.set(id, { callback, delay });
++        return id;
+       },
++      clearInterval: (id) => { intervals.delete(id); },
++      // Only the HDR operation timeout is controlled; other timers run at once.
++      setTimeout: (callback, delay) => {
++        const id = nextTimerId++;
++        if (delay === 5000) hdrTimeouts.set(id, callback);
++        else callback();
++        return id;
++      },
++      clearTimeout: (id) => { hdrTimeouts.delete(id); },
+       settingsStore: { clientSettings: { gamescope_hdr_enabled: false } },
+       webpackChunksteamui: {
+         push([, , initialize]) {
+@@ -317,6 +333,10 @@ function createHarness(initialEnabled, initialRuntimeRead, options = {}) {
+       },
+     },
+   };
++  if (options.scopeSetter) {
++    imports["@decky/ui"].createVarMapping = (filter) =>
++      new Map([options.scopeSetter].filter(filter).map((value) => ["scope", value]));
++  }
+   if (options.esm) {
+     delete context.window.webpackChunksteamui;
+     const mode = options.esm;
+@@ -388,6 +408,42 @@ function createHarness(initialEnabled, initialRuntimeRead, options = {}) {
+       runtime.pollHdrRunningApps();
+       await new Promise(resolve => setImmediate(resolve));
+     },
++    setWriteBehavior: (behavior) => { writeBehavior = behavior; },
++    setSettingsBehavior: (behavior) => { settingsBehavior = behavior; },
++    get hdrState() { return context.window.settingsStore.clientSettings.gamescope_hdr_enabled; },
++    set hdrState(value) { context.window.settingsStore.clientSettings.gamescope_hdr_enabled = value; },
++    writes: () => hdrWrites.map(([, enabled]) => enabled),
++    pendingHdrTimeouts: () => hdrTimeouts.size,
++    async expireHdrTimeouts() {
++      const callbacks = [...hdrTimeouts.values()];
++      hdrTimeouts.clear();
++      for (const callback of callbacks) callback();
++      await flush();
++    },
++    watchdogTimers: () => [...intervals.values()].filter(({ callback }) => callback.name === "pollHdrRunningApps"),
++    setRunningApps: (value) => { context.window.SteamUIStore = { RunningApps: value }; },
++    async poll(ids, times = 1) {
++      context.window.SteamUIStore = { RunningApps: ids.map((appid) => ({ appid })) };
++      for (let i = 0; i < times; i++) {
++        runtime.pollHdrRunningApps();
++        await flush();
++      }
++    },
++    async pollUnchanged(times = 1) {
++      for (let i = 0; i < times; i++) {
++        runtime.pollHdrRunningApps();
++        await flush();
++      }
++    },
++    endLaunchAction: () => runtime.finishSteamLaunchAction(),
++    async lifetime(unAppID, bRunning) {
++      runtime.handleAppLifetimeNotification({ unAppID, bRunning });
++      await flush();
++    },
++    async launch(appid) {
++      void runtime.applyCachedHdrForLaunch(appid);
++      await flush();
++    },
+     miniBadgeToast: runtime.miniBadgeToast,
+     miniBadgeWatchdog: {
+       ...runtime.miniBadgeWatchdog,
+@@ -1837,3 +1893,506 @@ test("Delayed restore cannot overwrite a newer launch", async () => {
+   await h.exitApp("457");
+   assert.deepEqual(h.hdrWrites, [["gamescope_hdr_enabled", true], ["gamescope_hdr_enabled", true], ["gamescope_hdr_enabled", false]]);
+ });
++
++// Session handling: 456 and 457 want HDR, 458 is an SDR game.
++async function createSessionHarness(extra = {}) {
++  const h = createRaceHarness({
++    persistentCache: {
++      "456": nativePersistentInfo,
++      "457": { ...nativePersistentInfo, appid: "457" },
++      "458": { ...sdrPersistentInfo, appid: "458" },
++      "3380832300": { ...nativePersistentInfo, appid: "3380832300", game: "Gigapocalypse", non_steam: true },
++    },
++    appStore: appStoreWith(nonSteamOverview),
++    ...extra,
++  });
++  await h.initialize();
++  h.clearLaunchCache();
++  return h;
++}
++
++test("a cancelled launch that never ran does not block later restores", async () => {
++  const h = await createSessionHarness();
++  await h.launch("458");
++  await h.poll([], 59);
++  await h.launch("456");
++  await h.poll([456]);
++  await h.exitApp("456");
++  assert.equal(h.hdrState, false);
++  await h.launch("457");
++  await h.poll([457]);
++  await h.exitApp("457");
++  await h.poll([], 60);
++  assert.equal(h.hdrState, false);
++  h.hdrState = true;
++  await h.launch("458");
++  await h.exitApp("458");
++  assert.equal(h.hdrState, true, "a new session captures a new baseline");
++});
++
++test("a cancelled HDR launch is restored after the never-started limit", async () => {
++  const h = await createSessionHarness();
++  await h.launch("456");
++  await h.poll([], 59);
++  assert.equal(h.hdrState, true);
++  await h.poll([]);
++  assert.equal(h.hdrState, false);
++});
++
++test("a very short session with a lifetime exit restores without the watchdog", async () => {
++  const h = await createSessionHarness();
++  await h.launch("456");
++  await h.exitApp("456");
++  assert.deepEqual(h.writes(), [true, false]);
++});
++
++test("a long-running launch action does not count as a cancelled launch", async () => {
++  const h = await createSessionHarness();
++  await h.startGame(nonSteamOverview.m_gameid);
++  await h.poll([], 200);
++  assert.equal(h.hdrState, true);
++  h.endLaunchAction();
++  await h.poll([], 59);
++  assert.equal(h.hdrState, true);
++  await h.poll([]);
++  assert.equal(h.hdrState, false);
++});
++
++test("a game reported running but absent from RunningApps keeps its HDR state", async () => {
++  const h = await createSessionHarness();
++  await h.launch("456");
++  await h.lifetime(456, true);
++  await h.poll([], 200);
++  assert.equal(h.hdrState, true);
++  await h.exitApp("456");
++  assert.equal(h.hdrState, false);
++});
++
++test("ending a nested SDR game returns to the HDR game still running", async () => {
++  const h = await createSessionHarness();
++  await h.launch("456");
++  await h.launch("458");
++  assert.equal(h.hdrState, false);
++  await h.exitApp("458");
++  assert.equal(h.hdrState, true);
++  await h.exitApp("456");
++  assert.equal(h.hdrState, false);
++  assert.deepEqual(h.writes(), [true, false, true, false]);
++});
++
++test("ending a nested HDR game returns to the SDR game still running", async () => {
++  const h = await createSessionHarness();
++  h.hdrState = true;
++  await h.launch("458");
++  await h.launch("456");
++  await h.exitApp("456");
++  assert.equal(h.hdrState, false);
++  await h.exitApp("458");
++  assert.equal(h.hdrState, true);
++});
++
++test("ending the older game does not disturb the newer mixed session", async () => {
++  const h = await createSessionHarness();
++  await h.launch("456");
++  await h.launch("458");
++  await h.exitApp("456");
++  assert.deepEqual(h.writes(), [true, false]);
++  await h.exitApp("458");
++  assert.deepEqual(h.writes(), [true, false, false]);
++});
++
++test("a relaunched game becomes the most recent session again", async () => {
++  const h = await createSessionHarness();
++  await h.launch("456");
++  await h.launch("458");
++  await h.launch("456");
++  await h.launch("457");
++  await h.exitApp("457");
++  assert.equal(h.hdrState, true);
++  assert.deepEqual(h.writes(), [true, false, true, true]);
++});
++
++test("Non-Steam exit is restored by the watchdog when Steam reports AppID 0", async () => {
++  const h = await createSessionHarness();
++  await h.startGame(nonSteamOverview.m_gameid);
++  h.endLaunchAction();
++  await h.poll([3380832300]);
++  await h.lifetime(0, false);
++  assert.equal(h.hdrState, true);
++  await h.poll([], 2);
++  assert.equal(h.hdrState, true);
++  await h.poll([]);
++  assert.equal(h.hdrState, false);
++});
++
++test("mixed Non-Steam HDR and Steam SDR sessions restore in order", async () => {
++  const h = await createSessionHarness();
++  await h.startGame(nonSteamOverview.m_gameid);
++  h.endLaunchAction();
++  await h.poll([3380832300]);
++  await h.launch("458");
++  await h.poll([3380832300, 458]);
++  assert.equal(h.hdrState, false);
++  await h.exitApp("458");
++  assert.equal(h.hdrState, true);
++  await h.lifetime(0, false);
++  await h.poll([], 3);
++  assert.equal(h.hdrState, false);
++});
++
++test("a quick relaunch after a forced exit does not inherit missed checks", async () => {
++  const h = await createSessionHarness();
++  await h.launch("456");
++  await h.poll([456]);
++  await h.poll([], 2);
++  await h.launch("456");
++  await h.poll([], 5);
++  assert.equal(h.hdrState, true);
++  await h.poll([456]);
++  await h.poll([], 3);
++  assert.equal(h.hdrState, false);
++});
++
++test("invalid RunningApps entries pause exit detection", async () => {
++  const h = await createSessionHarness();
++  await h.launch("456");
++  await h.poll([456]);
++  for (const value of [[null], [{}], "invalid", undefined]) {
++    h.setRunningApps(value);
++    await h.pollUnchanged(5);
++  }
++  assert.equal(h.hdrState, true);
++  await h.poll([], 3);
++  assert.equal(h.hdrState, false);
++});
++
++test("an unreadable baseline is never replaced by a plugin-written value", async () => {
++  const h = await createSessionHarness();
++  h.hdrState = undefined;
++  await h.launch("456");
++  await h.launch("458");
++  await h.exitApp("456");
++  await h.exitApp("458");
++  assert.deepEqual(h.writes(), [true, false], "no restore to a guessed value");
++  h.hdrState = true;
++  await h.launch("458");
++  await h.exitApp("458");
++  assert.equal(h.hdrState, true);
++});
++
++test("disabling restore keeps the game's HDR state and drops the baseline", async () => {
++  const h = await createSessionHarness({ restorePrevious: false });
++  await h.launch("456");
++  await h.exitApp("456");
++  assert.deepEqual(h.writes(), [true]);
++  h.setSettingsBehavior((settings) => Promise.resolve({ ...settings, restore_previous_hdr_state: true }));
++  await h.launch("458");
++  await h.exitApp("458");
++  assert.equal(h.hdrState, true, "the later session uses its own baseline");
++});
++
++test("a failed restore is retried until Steam accepts it", async () => {
++  const h = await createSessionHarness();
++  await h.launch("456");
++  let failures = 2;
++  h.setWriteBehavior((_enabled, apply) => {
++    if (failures-- > 0) return false;
++    apply();
++    return true;
++  });
++  await h.exitApp("456");
++  assert.equal(h.hdrState, true);
++  await h.poll([]);
++  assert.equal(h.hdrState, true);
++  await h.poll([]);
++  assert.equal(h.hdrState, false);
++  await h.poll([], 5);
++  assert.deepEqual(h.writes(), [true, false, false, false]);
++});
++
++test("a failed settings read during restore is retried", async () => {
++  const h = await createSessionHarness();
++  await h.launch("456");
++  h.setSettingsBehavior(() => Promise.reject(new Error("RPC failed")));
++  await h.exitApp("456");
++  h.setSettingsBehavior(undefined);
++  h.setRunningApps(undefined);
++  await h.pollUnchanged();
++  assert.equal(h.hdrState, false);
++});
++
++test("only one restore retry is queued while an attempt is pending", async () => {
++  const h = await createSessionHarness();
++  await h.launch("456");
++  h.setWriteBehavior(() => false);
++  await h.exitApp("456");
++  h.setWriteBehavior(undefined);
++  let reads = 0;
++  h.setSettingsBehavior(() => { reads += 1; return new Promise(() => {}); });
++  await h.poll([], 3);
++  assert.equal(reads, 1);
++  await h.expireHdrTimeouts();
++  assert.equal(reads, 1);
++  h.setSettingsBehavior(undefined);
++  await h.poll([]);
++  assert.equal(h.hdrState, false);
++});
++
++test("restore retries are bounded and drop the outdated baseline", async () => {
++  const h = await createSessionHarness();
++  await h.launch("456");
++  h.setWriteBehavior(() => Promise.reject(new Error("write failed")));
++  await h.exitApp("456");
++  await h.poll([], 20);
++  assert.deepEqual(h.writes(), [true, false, false, false, false, false]);
++  h.setWriteBehavior(undefined);
++  h.hdrState = true;
++  await h.launch("456");
++  await h.exitApp("456");
++  assert.equal(h.hdrState, true, "the user's later choice is preserved");
++});
++
++test("a new launch takes over from a failing restore and keeps the baseline", async () => {
++  const h = await createSessionHarness();
++  await h.launch("456");
++  h.setWriteBehavior(() => false);
++  await h.exitApp("456");
++  h.setWriteBehavior(undefined);
++  await h.launch("457");
++  await h.poll([457], 5);
++  assert.equal(h.hdrState, true);
++  await h.exitApp("457");
++  assert.equal(h.hdrState, false);
++});
++
++test("HDR writes never overlap", async () => {
++  const h = await createSessionHarness();
++  const gates = [];
++  let active = 0;
++  let maximum = 0;
++  h.setWriteBehavior((_enabled, apply) => {
++    const gate = deferred();
++    gates.push(gate);
++    maximum = Math.max(maximum, ++active);
++    return gate.promise.then(() => { active -= 1; apply(); return true; });
++  });
++  await h.launch("456");
++  await h.launch("458");
++  await h.lifetime(458, false);
++  assert.deepEqual(h.writes(), [true]);
++  for (let i = 0; i < 4 && gates[i]; i++) {
++    gates[i].resolve();
++    await flush();
++    await flush();
++  }
++  assert.equal(maximum, 1);
++  assert.equal(h.hdrState, true);
++});
++
++test("an exit while the launch waits in the queue cancels its write", async () => {
++  const h = await createSessionHarness();
++  const gate = deferred();
++  h.setWriteBehavior((_enabled, apply) => gate.promise.then(() => { apply(); return true; }));
++  await h.launch("458");
++  await h.launch("456");
++  await h.exitApp("456");
++  gate.resolve();
++  await flush();
++  assert.deepEqual(h.writes(), [false]);
++});
++
++test("disabling Auto HDR while the launch waits in the queue cancels its write", async () => {
++  const h = await createSessionHarness();
++  await h.mount();
++  const gate = deferred();
++  h.setWriteBehavior((_enabled, apply) => gate.promise.then(() => { apply(); return true; }));
++  await h.launch("458");
++  await h.launch("456");
++  const change = h.change(false);
++  await flush();
++  h.saves[0].resolve();
++  await change;
++  gate.resolve();
++  await flush();
++  assert.deepEqual(h.writes(), [false]);
++});
++
++test("a hanging Steam write does not block later sessions", async () => {
++  const h = await createSessionHarness();
++  h.setWriteBehavior(() => new Promise(() => {}));
++  await h.launch("456");
++  h.setWriteBehavior(undefined);
++  await h.launch("457");
++  assert.deepEqual(h.writes(), [true]);
++  await h.expireHdrTimeouts();
++  assert.deepEqual(h.writes(), [true, true]);
++  assert.equal(h.hdrState, true);
++});
++
++test("a hanging settings read does not block later sessions", async () => {
++  const h = await createSessionHarness();
++  await h.launch("456");
++  h.setSettingsBehavior(() => new Promise(() => {}));
++  await h.exitApp("456");
++  h.setSettingsBehavior(undefined);
++  await h.launch("457");
++  await h.expireHdrTimeouts();
++  assert.deepEqual(h.writes(), [true, true]);
++  await h.exitApp("457");
++  assert.equal(h.hdrState, false);
++});
++
++test("completed operations clear their timeout", async () => {
++  const h = await createSessionHarness();
++  await h.launch("456");
++  await h.exitApp("456");
++  assert.equal(h.pendingHdrTimeouts(), 0);
++});
++
++async function lateWriteHarness() {
++  const h = await createSessionHarness();
++  const late = [];
++  const hang = () => h.setWriteBehavior((_enabled, apply) => {
++    const gate = deferred();
++    late.push({
++      async complete() { apply(); gate.resolve(true); await flush(); await flush(); },
++      async fail() { apply(); gate.reject(new Error("late failure")); await flush(); await flush(); },
++      async refuse() { gate.resolve(false); await flush(); await flush(); },
++    });
++    return gate.promise;
++  });
++  return { h, late, hang, resume: () => h.setWriteBehavior(undefined) };
++}
++
++for (const outcome of ["complete", "fail"]) {
++  test(`a launch write that ends late (${outcome}) cannot undo a newer restore`, async () => {
++    const { h, late, hang, resume } = await lateWriteHarness();
++    hang();
++    await h.launch("456");
++    await h.expireHdrTimeouts();
++    resume();
++    await h.exitApp("456");
++    assert.equal(h.hdrState, false);
++    await late[0][outcome]();
++    assert.equal(h.hdrState, false);
++    assert.deepEqual(h.writes(), [true, false, false]);
++  });
++}
++
++test("a restore write that completes late cannot undo a newer launch", async () => {
++  const { h, late, hang, resume } = await lateWriteHarness();
++  await h.launch("456");
++  hang();
++  await h.exitApp("456");
++  await h.expireHdrTimeouts();
++  resume();
++  await h.launch("457");
++  await late[0].complete();
++  assert.equal(h.hdrState, true);
++  await h.exitApp("457");
++  assert.equal(h.hdrState, false);
++});
++
++test("a late completion during a newer write is corrected afterwards", async () => {
++  const { h, late, hang, resume } = await lateWriteHarness();
++  hang();
++  await h.launch("456");
++  await h.expireHdrTimeouts();
++  await h.exitApp("456");
++  assert.deepEqual(h.writes(), [true, false]);
++  resume();
++  await late[1].complete();
++  await late[0].complete();
++  assert.equal(h.hdrState, false);
++});
++
++test("late completions without a conflicting newer request cause no extra write", async () => {
++  const { h, late, hang, resume } = await lateWriteHarness();
++  hang();
++  await h.launch("456");
++  await h.expireHdrTimeouts();
++  await late[0].complete();
++  assert.equal(h.hdrState, true);
++  assert.deepEqual(h.writes(), [true]);
++  hang();
++  await h.launch("457");
++  await h.expireHdrTimeouts();
++  resume();
++  await h.launch("458");
++  await late[1].refuse();
++  assert.deepEqual(h.writes(), [true, true, false]);
++});
++
++test("a late write with the newest requested value needs no correction", async () => {
++  const { h, late, hang, resume } = await lateWriteHarness();
++  hang();
++  await h.launch("456");
++  await h.expireHdrTimeouts();
++  resume();
++  await h.launch("457");
++  await late[0].complete();
++  assert.equal(h.hdrState, true);
++  assert.deepEqual(h.writes(), [true, true]);
++});
++
++test("a queued newer launch makes a late-write correction unnecessary", async () => {
++  const { h, late, hang, resume } = await lateWriteHarness();
++  hang();
++  await h.launch("456");
++  await h.expireHdrTimeouts();
++  await h.exitApp("456");
++  resume();
++  await h.launch("457");
++  await late[0].complete();
++  await late[1].complete();
++  assert.equal(h.hdrState, true);
++  assert.deepEqual(h.writes(), [true, false, true]);
++});
++
++test("a late completion after plugin unload does not write again", async () => {
++  const { h, late, hang, resume } = await lateWriteHarness();
++  hang();
++  await h.launch("456");
++  await h.expireHdrTimeouts();
++  resume();
++  await h.exitApp("456");
++  h.stopLaunchRuntime();
++  await late[0].complete();
++  assert.deepEqual(h.writes(), [true, false]);
++});
++
++test("the exit watchdog starts once with the plugin and stops on dismount", async () => {
++  const h = await createSessionHarness();
++  assert.equal(h.watchdogTimers().length, 0);
++  const plugin = h.loadPlugin();
++  await flush();
++  assert.equal(h.watchdogTimers().length, 1);
++  assert.equal(h.watchdogTimers()[0].delay, 1000);
++  await h.launch("456");
++  h.setRunningApps([{ appid: 456 }]);
++  h.watchdogTimers()[0].callback();
++  h.setRunningApps([]);
++  for (let i = 0; i < 3; i++) h.watchdogTimers()[0].callback();
++  await flush();
++  assert.equal(h.hdrState, false);
++  plugin.onDismount();
++  assert.equal(h.watchdogTimers().length, 0);
++  h.loadPlugin();
++  assert.equal(h.watchdogTimers().length, 1);
++});
++
++test("an ambiguous Webpack setter never reaches the ESM search on launch", async () => {
++  const written = [];
++  const factory = () => function factory() { /* SteamClient.Settings.SetSetting clientSettings */ };
++  const setter = () => function setter(setting, value) {
++    // SteamClient.Settings.SetSetting
++    written.push([setting, value]);
++  };
++  const h = await createSessionHarness({
++    webpackFactories: { 1: factory(), 2: factory() },
++    webpackModules: { 1: { a: setter() }, 2: { b: setter() } },
++    scopeSetter: setter(),
++  });
++  await h.launch("456");
++  assert.deepEqual(written, []);
++});
