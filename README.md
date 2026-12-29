@@ -25,6 +25,8 @@ It detects HDR support for Steam and Non-Steam games, displays HDR status direct
 
 For installed games, a per-game **Override** can reverse the automatic launch decision.
 
+HDR Auto Pilot is currently **not distributed through the official Decky Plugin Store**.
+
 ---
 
 ## Features
@@ -119,6 +121,8 @@ Game exits
         ↓
 Restore previous HDR state
 </pre>
+
+When multiple games are running, HDR follows the most recently launched active game. The original HDR state is restored after the last game exits.
 
 **The launch path never waits for a live network request.**
 
@@ -230,7 +234,6 @@ Per-game Override selections and plugin settings are stored persistently.
 - Steam
 - Decky Loader
 - Gamescope
-- `gamescopectl` with `hdr_enabled` support
 - HDR-capable display
 - Working HDR output in the host system
 
@@ -240,7 +243,7 @@ It does **not** convert SDR games into HDR.
 
 ### Non-Steam games
 
-Version **1.0.1** supports games added to Steam as **Non-Steam games**. Non-Steam shortcuts participate in title-based PCGamingWiki lookup, persistent caching, detail and library mini badges, per-game Override, automatic HDR switching, and HDR state restoration.
+HDR Auto Pilot supports games added to Steam as **Non-Steam games**. Non-Steam shortcuts participate in title-based PCGamingWiki lookup, persistent caching, detail and library mini badges, per-game Override, automatic HDR switching, and HDR state restoration.
 
 Because Non-Steam shortcuts do not have public Steam AppIDs, lookup requires an exact normalized title match. Missing or ambiguous matches remain **No data** and default to SDR unless Override is enabled.
 
@@ -254,7 +257,7 @@ Because Non-Steam shortcuts do not have public Steam AppIDs, lookup requires an 
 | **ChimeraOS** | Yes | Expected to work, not yet tested |
 | **Nobara Steam/Game Mode** | Available | Expected to work, not yet tested |
 
-Compatibility requires a working Decky Loader environment and a `gamescopectl` implementation that supports reading and changing `hdr_enabled`.
+Compatibility requires a working Decky Loader environment and HDR support in Steam Game Mode.
 
 The plugin contains no Bazzite-specific user paths, fixed user IDs, or fixed Gamescope session names. Runtime Gamescope sessions are detected dynamically.
 
@@ -264,16 +267,51 @@ Windows and macOS are not supported.
 
 ## Installation
 
-HDR Auto Pilot is currently **not distributed through the official Decky Plugin Store**. Install it from a release ZIP through Decky Loader:
+### Step 1: Install Decky Loader
 
-1. Install [Decky Loader](https://decky.xyz/) if it is not already installed.
-2. Download the current HDR Auto Pilot release ZIP from the [GitHub Releases page](https://github.com/Tri70n/hdr-auto-pilot/releases).
-3. Open the Decky Loader settings and enable **Developer mode**.
+Decky Loader is a free plugin manager that integrates directly into Steam Gaming Mode. If Decky Loader is already installed, skip to Step 2.
+
+#### SteamOS / Steam Deck
+
+1. Open the Steam menu, select **Power**, and switch to Desktop Mode.
+2. Open a web browser and download the [official Decky Loader installer](https://github.com/SteamDeckHomebrew/decky-installer/releases/latest/download/decky_installer.desktop).
+3. Move the downloaded installer to your desktop and double-click it.
+4. Follow the installer instructions and choose the latest stable release.
+5. Return to Gaming Mode using the desktop shortcut.
+6. Open the Quick Access Menu (the three-dot button on Steam Deck). A plug icon should now appear for Decky Loader.
+
+#### Bazzite
+
+1. Switch to Desktop Mode.
+2. Open the terminal application and enter:
+
+```bash
+ujust setup-decky
+```
+
+3. Follow the installation instructions and return to Gaming Mode.
+4. Open the Quick Access Menu and select the Decky Loader plug icon.
+
+For additional help, see the [official Decky Loader documentation](https://github.com/SteamDeckHomebrew/decky-loader) or the [Bazzite documentation](https://docs.bazzite.gg/Installing_and_Managing_Software/ujust/).
+
+### Step 2: Install HDR Auto Pilot
+
+1. In Desktop Mode, download the latest HDR Auto Pilot release ZIP and save it in your Downloads folder.
+2. Return to Gaming Mode and open Decky Loader through the Quick Access Menu.
+3. Open Decky Loader settings using the gear icon and enable **Developer mode**.
 4. Open the **Developer** section in Decky Loader.
 5. Next to **Install Plugin from ZIP File**, select **Browse**.
-6. Select the downloaded HDR Auto Pilot release ZIP and install it.
+6. Select the downloaded HDR Auto Pilot ZIP file and install it.
+7. Open HDR Auto Pilot from the Decky Loader plugin list.
 
-No terminal commands, `sudo`, or root access are required for normal installation. Do not extract the ZIP manually; select the downloaded ZIP file directly in Decky Loader.
+Do not extract the ZIP file manually.
+
+---
+
+## Known limitations
+
+- Reloading the plugin or restarting Steam while a game is running may require manually restoring HDR.
+- Delayed Steam operations or rapid manual HDR changes may occasionally result in an unexpected HDR state.
 
 ---
 
@@ -332,18 +370,6 @@ The Python backend handles:
 ### PCGamingWiki helper
 
 `pcgw_helper.py` performs isolated PCGamingWiki resolution in a sanitized Python environment.
-
----
-
-## Design principles
-
-HDR Auto Pilot follows a few deliberate rules:
-
-- Game launches must never depend on a live network request.
-- Native HDR and SDR-to-HDR conversion are not treated as the same thing.
-- Compatibility metadata and user overrides remain separate.
-- Unknown compatibility defaults conservatively to SDR.
-- The user can reverse the automated decision for an installed game.
 
 ---
 
