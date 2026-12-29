@@ -240,7 +240,7 @@ It does **not** convert SDR games into HDR.
 
 ### Non-Steam games
 
-Version **1.0.0** supports games added to Steam as **Non-Steam games**. Non-Steam shortcuts participate in title-based PCGamingWiki lookup, persistent caching, detail and library mini badges, per-game Override, automatic HDR switching, and HDR state restoration.
+Version **1.0.1** supports games added to Steam as **Non-Steam games**. Non-Steam shortcuts participate in title-based PCGamingWiki lookup, persistent caching, detail and library mini badges, per-game Override, automatic HDR switching, and HDR state restoration.
 
 Because Non-Steam shortcuts do not have public Steam AppIDs, lookup requires an exact normalized title match. Missing or ambiguous matches remain **No data** and default to SDR unless Override is enabled.
 

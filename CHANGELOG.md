@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## 1.0.1 - 2026-12-30
+
+### Fixed
+
+- Restored automatic HDR switching with current Steam clients using ES modules, with safe client-setting discovery and rejection of ambiguous matches.
+- Improved HDR restoration after forced quits and cancelled launches for Steam and Non-Steam games.
+- Corrected HDR state management for overlapping game sessions and quick relaunches.
+- Added timeouts, bounded restore retries, and safeguards against stale writes and manual HDR changes.
+
+### Changed
+
+- Updated `@decky/ui` to 5.0.4 for compatibility with Decky Loader 4 and current Steam clients.
+
+### Known limitations
+
+- Reloading the plugin or restarting Steam during a game may require manually restoring HDR.
+- Delayed Steam operations and manual HDR changes made in rapid succession may occasionally produce an unexpected HDR state.
+
 ## 1.0.0 - 2026-10-24
 
 ### Added

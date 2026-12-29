@@ -1,6 +1,6 @@
 {
   "name": "decky-hdr",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Decky Loader plugin for automatic HDR switching and HDR compatibility badges for Steam and Non-Steam games",
   "type": "module",
   "scripts": {
