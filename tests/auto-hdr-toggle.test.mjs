@@ -315,6 +315,19 @@ function createHarness(initialEnabled, initialRuntimeRead, options = {}) {
       },
     },
   };
+  if (options.esm) {
+    delete context.window.webpackChunksteamui;
+    const originalRequire = context.require;
+    context.require = (name) => {
+      const value = originalRequire(name);
+      if (name !== "@decky/ui") return value;
+      return {
+        ...value,
+        findModuleExport: (filter) => options.esm === "missing" ? undefined : [currentSettingModule.qt].find(filter),
+        findVar: () => undefined,
+      };
+    };
+  }
   vm.runInNewContext(compiled, context, { filename: "index.test.cjs" });
   const runtime = context.exports.toggleTest;
   runtime.pcgwLaunchCache.set("123", {
@@ -1651,4 +1664,38 @@ test("plugin dismount unregisters mini-badge UI mode tracking", () => {
   });
   h.changeUiMode(4);
   assert.deepEqual(h.toastMessages, []);
+});
+
+function createEsmHarness(esm = true) {
+  return createHarness(true, undefined, {
+    esm,
+    appStore: appStoreWith({ appid: 3669870, display_name: "ESM HDR game", app_type: 1 }),
+    persistentCache: { "3669870": { ...nativePersistentInfo, appid: "3669870" } },
+  });
+}
+
+test("ESM setter enables HDR without Webpack", async () => {
+  const h = createEsmHarness();
+  await h.initialize();
+  h.clearLaunchCache();
+  await h.startGame("3669870");
+  assert.deepEqual(h.hdrWrites, [["gamescope_hdr_enabled", true]]);
+});
+
+test("ESM setter restores previous HDR state", async () => {
+  const h = createEsmHarness();
+  await h.initialize();
+  h.clearLaunchCache();
+  await h.startGame("3669870");
+  await h.exitApp("3669870");
+  assert.deepEqual(h.hdrWrites, [["gamescope_hdr_enabled", true], ["gamescope_hdr_enabled", false]]);
+});
+
+test("Missing ESM setter fails closed", async () => {
+  const h = createEsmHarness("missing");
+  await h.initialize();
+  h.clearLaunchCache();
+  await h.startGame("3669870");
+  await h.exitApp("3669870");
+  assert.deepEqual(h.hdrWrites, []);
 });

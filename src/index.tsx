@@ -1,3 +1,4 @@
+import { findModuleExport, findVar } from "@decky/ui";
 import {
   ButtonItem,
   DialogButton,
@@ -690,47 +691,17 @@ async function refreshRuntimeHdrSettings() {
 }
 
 
-function setSteamHdrPluginLevel(
-  enabled: boolean
-): Promise<any> {
-  const req =
-    getSteamWebpackRequire();
-
-  if (!req) {
-    return Promise.reject(
-      new Error(
-        "Steam Webpack runtime unavailable"
-      )
-    );
-  }
-
-  const setter =
-    steamSettingSetter ??
-    getSteamSettingSetter(req);
-
-  if (
-    !setter
-  ) {
-    return Promise.reject(
-      new Error(
-        "Steam client-setting setter unavailable"
-      )
-    );
-  }
-
+function setSteamHdrPluginLevel(enabled: boolean): Promise<any> {
+  const filter = (value: any): boolean => {
+    if (typeof value !== "function" || value.length !== 2) return false;
+    try { return String(value).includes("SteamClient.Settings.SetSetting"); } catch { return false; }
+  };
+  const req = getSteamWebpackRequire();
+  const setter = steamSettingSetter ?? (req ? getSteamSettingSetter(req) : null) ?? (typeof findModuleExport === "function" ? findModuleExport(filter) : null) ?? (typeof findVar === "function" ? findVar(filter) : null);
+  if (!setter) return Promise.reject(new Error("Steam ESM client-setting setter unavailable"));
   steamSettingSetter = setter;
-
-  console.log(
-    "Decky HDR: plugin-level HDR request",
-    enabled
-  );
-
-  return Promise.resolve(
-    setter(
-      "gamescope_hdr_enabled",
-      enabled
-    )
-  );
+  console.log("Decky HDR: ESM HDR request", enabled);
+  return Promise.resolve(setter("gamescope_hdr_enabled", enabled));
 }
 
 
