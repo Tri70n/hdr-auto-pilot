@@ -10,7 +10,7 @@ const source = readFileSync(new URL("../src/index.tsx", import.meta.url), "utf8"
 const compiled = ts.transpileModule(`${source}
   export const toggleTest = {
     Content, refreshRuntimeHdrSettings, applyCachedHdrForLaunch,
-    handleAppLifetimeNotification, stopSteamLaunchRuntime, pcgwLaunchCache,
+    handleAppLifetimeNotification, stopSteamLaunchRuntime, pcgwLaunchCache, pollHdrRunningApps,
     resolveSteamLaunchIdentity, getHdrAllSteamLibraryIds,
     getHdrMiniBadgeAppId, getHdrInfoForApp,
     getFrontendHdrInfoForApp, getSteamSettingSetter,
@@ -200,6 +200,7 @@ function createHarness(initialEnabled, initialRuntimeRead, options = {}) {
         }
         if (name === "get_settings") {
           reads += 1;
+          if (reads === 2 && options.restoreReadDeferred) return options.restoreReadDeferred.promise;
           return reads === 1 && initialRuntimeRead
             ? initialRuntimeRead.promise
             : Promise.resolve({ ...persisted });
@@ -255,6 +256,7 @@ function createHarness(initialEnabled, initialRuntimeRead, options = {}) {
     qt(setting, enabled) {
       // SteamClient.Settings.SetSetting
       hdrWrites.push([setting, enabled]);
+      if (options.trackHdrState) context.window.settingsStore.clientSettings.gamescope_hdr_enabled = enabled;
     },
   };
   const webpackFactories =
@@ -317,15 +319,34 @@ function createHarness(initialEnabled, initialRuntimeRead, options = {}) {
   };
   if (options.esm) {
     delete context.window.webpackChunksteamui;
+    const mode = options.esm;
+    const setter = currentSettingModule.qt;
+    const otherSetter = function otherSetter(setting, enabled) {
+      // SteamClient.Settings.SetSetting
+      hdrWrites.push([setting, enabled]);
+    };
+    if (options.esmLogs) {
+      context.console.error = (...args) => options.esmLogs.push(args.map(String).join(" "));
+      context.console.warn = context.console.error;
+    }
+    if (mode === "direct" || mode === "direct-throws" || mode === "rejected") {
+      context.window.settingsStore.GetClientSetting = (key) => {
+        if (mode === "direct-throws") throw new Error("Direct lookup failed");
+        return [false, (enabled) => {
+          setter(key, enabled);
+          if (mode === "rejected") return false;
+        }];
+      };
+    }
     const originalRequire = context.require;
     context.require = (name) => {
       const value = originalRequire(name);
       if (name !== "@decky/ui") return value;
-      return {
-        ...value,
-        findModuleExport: (filter) => options.esm === "missing" ? undefined : [currentSettingModule.qt].find(filter),
-        findVar: () => undefined,
-      };
+      return { ...value, createVarMapping: mode === "missing-api" ? undefined : (filter) => {
+        if (mode === "scope-throws" || mode === "direct") throw new Error("Scope lookup failed");
+        const candidates = mode === "missing" ? [] : mode === "ambiguous" ? [setter, otherSetter] : mode === "duplicate" ? [setter, setter] : [setter];
+        return new Map(candidates.filter(filter).map((v, i) => [i, v]));
+      }};
     };
   }
   vm.runInNewContext(compiled, context, { filename: "index.test.cjs" });
@@ -362,6 +383,11 @@ function createHarness(initialEnabled, initialRuntimeRead, options = {}) {
     setLaunchCache: (appid, info) => runtime.pcgwLaunchCache.set(appid, info),
     beginCacheClear: () => runtime.beginHdrCacheClear(),
     stopLaunchRuntime: () => runtime.stopSteamLaunchRuntime(),
+    async pollRunningApps(ids) {
+      context.window.SteamUIStore = ids === null ? undefined : { RunningApps: ids.map(appid => ({ appid })) };
+      runtime.pollHdrRunningApps();
+      await new Promise(resolve => setImmediate(resolve));
+    },
     miniBadgeToast: runtime.miniBadgeToast,
     miniBadgeWatchdog: {
       ...runtime.miniBadgeWatchdog,
@@ -1666,9 +1692,10 @@ test("plugin dismount unregisters mini-badge UI mode tracking", () => {
   assert.deepEqual(h.toastMessages, []);
 });
 
-function createEsmHarness(esm = true) {
+function createEsmHarness(esm = true, extra = {}) {
   return createHarness(true, undefined, {
     esm,
+    ...extra,
     appStore: appStoreWith({ appid: 3669870, display_name: "ESM HDR game", app_type: 1 }),
     persistentCache: { "3669870": { ...nativePersistentInfo, appid: "3669870" } },
   });
@@ -1698,4 +1725,115 @@ test("Missing ESM setter fails closed", async () => {
   await h.startGame("3669870");
   await h.exitApp("3669870");
   assert.deepEqual(h.hdrWrites, []);
+});
+
+for (const mode of ["direct", "direct-throws", "duplicate"]) {
+  test(`HDR setter succeeds in ${mode} mode`, async () => {
+    const h = createEsmHarness(mode);
+    await h.initialize();
+    h.clearLaunchCache();
+    await h.startGame("3669870");
+    await h.exitApp("3669870");
+    assert.deepEqual(h.hdrWrites, [["gamescope_hdr_enabled", true], ["gamescope_hdr_enabled", false]]);
+  });
+}
+for (const mode of ["ambiguous", "scope-throws", "missing-api"]) {
+  test(`HDR setter fails closed in ${mode} mode`, async () => {
+    const h = createEsmHarness(mode);
+    await h.initialize();
+    h.clearLaunchCache();
+    await h.startGame("3669870");
+    await h.exitApp("3669870");
+    assert.deepEqual(h.hdrWrites, []);
+  });
+}
+test("Explicit Steam rejection is reported as an error", async () => {
+  const logs = [];
+  const h = createEsmHarness("rejected", { esmLogs: logs });
+  await h.initialize();
+  h.clearLaunchCache();
+  await h.startGame("3669870");
+  assert.deepEqual(h.hdrWrites, [["gamescope_hdr_enabled", true]]);
+  assert.ok(logs.some((line) => line.includes("Steam rejected the HDR setting")));
+});
+
+async function createWatchdogHarness() {
+  const h = createEsmHarness("direct");
+  await h.initialize();
+  h.clearLaunchCache();
+  await h.startGame("3669870");
+  return h;
+}
+test("Watchdog restores HDR after forced game exit", async () => {
+  const h = await createWatchdogHarness();
+  await h.pollRunningApps([3669870]);
+  for (let i=0;i<3;i++) await h.pollRunningApps([]);
+  assert.deepEqual(h.hdrWrites, [["gamescope_hdr_enabled",true],["gamescope_hdr_enabled",false]]);
+});
+test("Watchdog tolerates transient empty running list", async () => {
+  const h = await createWatchdogHarness();
+  await h.pollRunningApps([3669870]);
+  await h.pollRunningApps([]);
+  await h.pollRunningApps([]);
+  await h.pollRunningApps([3669870]);
+  await h.pollRunningApps([]);
+  assert.deepEqual(h.hdrWrites, [["gamescope_hdr_enabled",true]]);
+});
+test("Watchdog ignores unavailable running list", async () => {
+  const h = await createWatchdogHarness();
+  await h.pollRunningApps([3669870]);
+  for (let i=0;i<5;i++) await h.pollRunningApps(null);
+  assert.deepEqual(h.hdrWrites, [["gamescope_hdr_enabled",true]]);
+});
+test("Watchdog does not duplicate normal restoration", async () => {
+  const h = await createWatchdogHarness();
+  await h.pollRunningApps([3669870]);
+  await h.exitApp("3669870");
+  for (let i=0;i<5;i++) await h.pollRunningApps([]);
+  assert.deepEqual(h.hdrWrites, [["gamescope_hdr_enabled",true],["gamescope_hdr_enabled",false]]);
+});
+test("Watchdog does not restore before game is observed running", async () => {
+  const h = await createWatchdogHarness();
+  for (let i=0;i<5;i++) await h.pollRunningApps([]);
+  assert.deepEqual(h.hdrWrites, [["gamescope_hdr_enabled",true]]);
+});
+
+function createRaceHarness(extra = {}) {
+  return createHarness(true, undefined, { trackHdrState: true, persistentCache: { "456": nativePersistentInfo, "457": { ...nativePersistentInfo, appid: "457" } }, ...extra });
+}
+test("Overlapping games restore the original HDR state only after the final exit", async () => {
+  const h = createRaceHarness();
+  await h.initialize();
+  h.clearLaunchCache();
+  await h.runLaunch("456");
+  await h.runLaunch("457");
+  await h.exitApp("456");
+  assert.deepEqual(h.hdrWrites, [["gamescope_hdr_enabled", true], ["gamescope_hdr_enabled", true]]);
+  await h.exitApp("457");
+  assert.deepEqual(h.hdrWrites, [["gamescope_hdr_enabled", true], ["gamescope_hdr_enabled", true], ["gamescope_hdr_enabled", false]]);
+});
+test("Duplicate launch preserves the original HDR baseline", async () => {
+  const h = createRaceHarness();
+  await h.initialize();
+  h.clearLaunchCache();
+  await h.runLaunch("456");
+  await h.runLaunch("456");
+  await h.exitApp("456");
+  assert.deepEqual(h.hdrWrites, [["gamescope_hdr_enabled", true], ["gamescope_hdr_enabled", true], ["gamescope_hdr_enabled", false]]);
+});
+test("Delayed restore cannot overwrite a newer launch", async () => {
+  const read = deferred();
+  const h = createRaceHarness({ restoreReadDeferred: read });
+  await h.initialize();
+  h.clearLaunchCache();
+  await h.runLaunch("456");
+  const exit = h.exitApp("456");
+  await flush();
+  const launch = h.runLaunch("457");
+  await flush();
+  read.resolve({ ...h.persisted });
+  await Promise.all([exit, launch]);
+  assert.deepEqual(h.hdrWrites, [["gamescope_hdr_enabled", true], ["gamescope_hdr_enabled", true]]);
+  await h.exitApp("457");
+  assert.deepEqual(h.hdrWrites, [["gamescope_hdr_enabled", true], ["gamescope_hdr_enabled", true], ["gamescope_hdr_enabled", false]]);
 });
