@@ -8,7 +8,7 @@
 
 - Restored automatic HDR switching with current Steam clients using ES modules, with safe client-setting discovery and rejection of ambiguous matches.
 - Improved HDR restoration after forced quits and cancelled launches for Steam and Non-Steam games.
-- Corrected HDR state management for overlapping game sessions and quick relaunches.
+- Improved HDR state management for multiple running games, including restoration of the HDR state required by the remaining game after another game exits. Fixed HDR handling during quick relaunches.
 - Added timeouts, bounded restore retries, and safeguards against stale writes and manual HDR changes.
 
 ### Changed

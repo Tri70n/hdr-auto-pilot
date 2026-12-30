@@ -9,29 +9,31 @@
 </p>
 
 <p align="center">
-  Library status badges ·
+  HDR Info Badges ·
   <a href="https://www.pcgamingwiki.com/">PCGamingWiki</a> +
   <a href="https://store.steampowered.com/curator/33286359/">Steam HDR Curator</a> ·
   Automatic HDR switching · State restore · Per-game overrides
 </p>
+
 ---
 
 ## About
 
 **HDR Auto Pilot** is a Decky Loader plugin for Linux-based Steam Game Mode systems that integrates HDR compatibility information and automatic HDR switching directly into the Steam library.
 
-It detects HDR support for Steam and Non-Steam games, displays HDR status directly in the library and on game detail pages, automatically configures HDR before launch, and can restore the previous HDR state after the game exits.
+It detects HDR support for Steam and Non-Steam games, displays HDR info badges on game detail pages and on the Home and Library screens, automatically configures HDR before launch, and can restore the previous HDR state after the game exits.
 
 For installed games, a per-game **Override** can reverse the automatic launch decision.
 
 HDR Auto Pilot is currently **not distributed through the official Decky Plugin Store**.
+
 ---
 
 ## Features
 
 - Automatic HDR switching before game launch
-- HDR status badges on Steam game detail pages
-- Compact HDR status badges directly on Steam library capsules
+- Game detail badges
+- Compact mini badges on the Home and Library screens
 - HDR information for installed and non-installed Steam games and Non-Steam shortcuts
 - Background HDR compatibility preload for the full library
 - Automatic detection and preload of newly added library games
@@ -40,6 +42,7 @@ HDR Auto Pilot is currently **not distributed through the official Decky Plugin 
 - Persistent local compatibility cache
 - Manual HDR data refresh
 - No live network requests on the launch-critical path
+
 ---
 
 ## Requirements
@@ -55,7 +58,6 @@ HDR Auto Pilot controls the HDR state exposed by the Steam / Gamescope environme
 
 It does **not** convert SDR games into HDR.
 
-
 ### Platform compatibility
 
 | Platform | Gamescope / Game Mode | HDR Auto Pilot status |
@@ -69,6 +71,7 @@ It does **not** convert SDR games into HDR.
 The plugin contains no Bazzite-specific user paths, fixed user IDs, or fixed Gamescope session names. Runtime Gamescope sessions are detected dynamically.
 
 Windows and macOS are not supported.
+
 ---
 
 ## Installation
@@ -111,9 +114,10 @@ For additional help, see the [official Decky Loader documentation](https://githu
 7. Open HDR Auto Pilot from the Decky Loader plugin list.
 
 Do not extract the ZIP file manually.
+
 ---
 
-## HDR status
+## HDR Info Badges
 
 | Status | Meaning | Auto Pilot default |
 | --- | --- | --- |
@@ -122,7 +126,7 @@ Do not extract the ZIP file manually.
 | **Workaround** | HDR is available through a known workaround | HDR OFF |
 | **No data** | No reliable HDR information is available | HDR OFF |
 
-### Library mini badges
+### Library Mini Badges
 
 HDR Auto Pilot displays the detected HDR state directly on Steam library capsules for installed and non-installed Steam games and Non-Steam shortcuts.
 
@@ -130,9 +134,13 @@ HDR Auto Pilot displays the detected HDR state directly on Steam library capsule
   <img src="assets/screenshots/Library_MiniBadges.jpg" width="900" alt="HDR Auto Pilot mini badges in the Steam library">
 </p>
 
-### Game detail badges
+### Home Mini Badges
 
-HDR Auto Pilot also displays a larger HDR status badge on Steam game detail pages.
+Compact HDR info badges are also displayed on the Steam Home screen.
+
+### Game Detail Badges
+
+HDR Auto Pilot also displays a larger HDR info badge on Steam game detail pages.
 
 For **installed games**, the badge is shown together with the per-game **Override** control:
 
@@ -161,6 +169,7 @@ For **non-installed games**, the same HDR states are shown without the Override 
 </table>
 
 The detail badge also shows the source that supplied the compatibility information.
+
 ---
 
 ## Automatic HDR switching
@@ -185,9 +194,8 @@ Game exits
 Restore previous HDR state (if enabled)
 </pre>
 
-When multiple games are running, HDR follows the most recently launched active game. If state restoration is enabled, the original HDR state is restored after the last game exits.
-
 **The launch path never waits for a live network request.**
+
 ---
 
 ## Per-game Override
@@ -217,6 +225,7 @@ Override is useful for cases such as:
 - manually configured HDR workarounds
 
 For **Workaround** results, HDR remains disabled by default because HDR Auto Pilot cannot know whether the required modification is actually installed.
+
 ---
 
 ## Plugin settings
@@ -225,7 +234,7 @@ HDR Auto Pilot currently provides settings for:
 
 - enabling or disabling automatic HDR switching
 - restoring the previous HDR state after game exit
-- enabling or disabling library mini badges
+- enabling or disabling mini badges
 - showing mini badges independently on the Game Mode Home screen and in the Library
 - refreshing cached HDR compatibility data
 
@@ -236,6 +245,7 @@ Per-game Override selections and plugin settings are stored persistently.
 <p align="center">
   <img src="assets/screenshots/Plugin_Settings_0418.jpg" width="700" alt="HDR Auto Pilot settings">
 </p>
+
 ---
 
 ## Data sources and caching
@@ -277,12 +287,14 @@ Steam Game Mode shows a short notification when HDR data has to be loaded from t
 After the initial library snapshot, newly added Steam games are detected automatically. Only previously unknown AppIDs are added to the preload queue; existing library entries are not scanned again.
 
 Steam HDR Curator information is stored in a separate persistent cache and refreshed periodically.
+
 ---
 
 ## Known limitations
 
 - Reloading the plugin or restarting Steam while a game is running may require manually restoring HDR.
 - Delayed Steam operations or rapid manual HDR changes may occasionally result in an unexpected HDR state.
+
 ---
 
 ## Privacy
@@ -295,6 +307,7 @@ HDR Auto Pilot:
 - contains no telemetry
 
 Network access is used only to retrieve HDR compatibility metadata.
+
 ---
 
 ## Project structure
@@ -319,8 +332,8 @@ hdr-auto-pilot/
 
 The TypeScript/React frontend handles:
 
-- Steam library badge integration
-- mini badges
+- game detail badges
+- Home and Library mini badges
 - Override control
 - plugin settings
 - controller navigation
@@ -341,6 +354,7 @@ The Python backend handles:
 ### PCGamingWiki helper
 
 `pcgw_helper.py` performs isolated PCGamingWiki resolution in a sanitized Python environment.
+
 ---
 
 ## Credits
@@ -351,6 +365,7 @@ HDR compatibility information is provided by:
 - [Steam HDR Curator](https://store.steampowered.com/curator/33286359/)
 
 Built for [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) using the official Decky plugin template.
+
 ---
 
 ## License
