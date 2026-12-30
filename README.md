@@ -12,7 +12,7 @@
   HDR Info Badges ·
   <a href="https://www.pcgamingwiki.com/">PCGamingWiki</a> +
   <a href="https://store.steampowered.com/curator/33286359/">Steam HDR Curator</a> ·
-  Automatic HDR switching · State restore · Per-game overrides
+  Automatic HDR switching · HDR state restore · Per-game overrides
 </p>
 
 ---
