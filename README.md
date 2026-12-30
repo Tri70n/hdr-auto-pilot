@@ -19,11 +19,7 @@
 
 ## About
 
-**HDR Auto Pilot** is a Decky Loader plugin for Linux-based Steam Game Mode systems that integrates HDR compatibility information and automatic HDR switching directly into the Steam library.
-
-It detects HDR support for Steam and Non-Steam games, displays HDR info badges on game detail pages and on the Home and Library screens, automatically configures HDR before launch, and can restore the previous HDR state after the game exits.
-
-For installed games, a per-game **Override** can reverse the automatic launch decision.
+**HDR Auto Pilot** is a Decky Loader plugin that automatically configures HDR for Steam and Non-Steam games on Linux. It uses compatibility information from PCGamingWiki and Steam HDR Curator rather than analyzing the video output of a game.
 
 HDR Auto Pilot is currently **not distributed through the official Decky Plugin Store**.
 
@@ -31,17 +27,14 @@ HDR Auto Pilot is currently **not distributed through the official Decky Plugin 
 
 ## Features
 
-- Automatic HDR switching before game launch
-- Game detail badges
-- Compact mini badges on the Home and Library screens
-- HDR information for installed and non-installed Steam games and Non-Steam shortcuts
-- Background HDR compatibility preload for the full library
-- Automatic detection and preload of newly added library games
-- Per-game **Override** for installed titles
-- Automatic restoration of the previous HDR state after game exit
-- Persistent local compatibility cache
-- Manual HDR data refresh
-- No live network requests on the launch-critical path
+- Automatic HDR switching at game launch
+- Optional HDR state restore after game exit
+- HDR info badges on game detail pages and the Home and Library screens
+- Support for installed and non-installed Steam games and Non-Steam shortcuts
+- Per-game overrides
+- Background loading of HDR compatibility information
+- Automatic detection of newly added games
+- Persistent local cache with manual refresh
 
 ---
 
@@ -71,6 +64,242 @@ It does **not** convert SDR games into HDR.
 The plugin contains no Bazzite-specific user paths, fixed user IDs, or fixed Gamescope session names. Runtime Gamescope sessions are detected dynamically.
 
 Windows and macOS are not supported.
+
+---
+
+## HDR Info Badges
+
+| Status | Meaning | Auto Pilot default |
+| --- | --- | --- |
+| **HDR** | Native HDR support detected | HDR ON |
+| **No HDR** | No native HDR support detected | HDR OFF |
+| **Workaround** | HDR is available through a known workaround | HDR OFF |
+| **No data** | No reliable HDR information is available | HDR OFF |
+
+### Library Mini Badges
+
+Mini badges show HDR compatibility on game covers in the Steam Library.
+
+<p align="center">
+  <img src="assets/screenshots/Library_MiniBadges.jpg" width="900" alt="HDR Auto Pilot mini badges in the Steam library">
+</p>
+
+### Home Mini Badges
+
+The same compact badges appear on game covers on the Steam Home screen.
+
+### Game Detail Badges
+
+Game detail pages display a larger badge with more detailed HDR information.
+
+For **installed games**, the badge includes an override switch:
+
+<table>
+<tr>
+<td width="50%"><strong>HDR</strong><br><img src="assets/screenshots/Game_Installed_HDR.jpg" alt="Installed game with HDR"></td>
+<td width="50%"><strong>No HDR</strong><br><img src="assets/screenshots/Game_Installed_NoHDR.jpg" alt="Installed game without HDR"></td>
+</tr>
+<tr>
+<td width="50%"><strong>Workaround</strong><br><img src="assets/screenshots/Game_Installed_Workaround.jpg" alt="Installed game with HDR workaround"></td>
+<td width="50%"><strong>No data</strong><br><img src="assets/screenshots/Game_Installed_NoData.jpg" alt="Installed game with no HDR data"></td>
+</tr>
+</table>
+
+For **non-installed games**, the badge displays the same compatibility information without the override switch:
+
+<table>
+<tr>
+<td width="50%"><strong>HDR</strong><br><img src="assets/screenshots/Game_NotInstalled_HDR.jpg" alt="Non-installed game with HDR"></td>
+<td width="50%"><strong>No HDR</strong><br><img src="assets/screenshots/Game_NotInstalled_NoHDR.jpg" alt="Non-installed game without HDR"></td>
+</tr>
+<tr>
+<td width="50%"><strong>Workaround</strong><br><img src="assets/screenshots/Game_NotInstalled_Workaround.jpg" alt="Non-installed game with HDR workaround"></td>
+<td width="50%"><strong>No data</strong><br><img src="assets/screenshots/Game_NotInstalled_NoData.jpg" alt="Non-installed game with no HDR data"></td>
+</tr>
+</table>
+
+The detail badge also identifies the source of the HDR information.
+
+---
+
+## Automatic HDR switching
+
+HDR Auto Pilot uses cached HDR information to configure HDR before launching a game.
+
+<pre>
+Game launch
+        ↓
+Read cached HDR result
+        ↓
+Apply per-game override
+        ↓
+Remember previous HDR state
+        ↓
+Set global HDR state
+        ↓
+Launch game
+        ↓
+Game exits
+        ↓
+Restore previous HDR state (if enabled)
+</pre>
+
+**Game launches do not wait for network requests.**
+
+---
+
+## Per-Game Override
+
+For installed games, the **Override** switch appears next to the HDR info badge.
+
+The override option reverses the automatic HDR decision for that game.
+
+| Default setting | With override |
+| --- | --- |
+| Enable HDR | Launch in SDR |
+| Disable HDR | Launch with HDR enabled |
+
+The override changes the HDR setting without changing the compatibility information shown on the badge.
+
+<p align="center">
+  <img src="assets/screenshots/Game_Installed_Workaround_Override.jpg" width="700" alt="Per-game HDR Override">
+</p>
+
+The override option is useful for:
+
+- HDR mods
+- RenoDX profiles
+- Community HDR patches
+- Injectors
+- Incomplete compatibility metadata
+- Manually configured HDR workarounds
+
+For **Workaround** results, HDR remains disabled by default because HDR Auto Pilot cannot know whether the required modification is actually installed.
+
+---
+
+## Plugin settings
+
+- Enable or disable automatic HDR switching
+- Restore the previous HDR state after game exit
+- Enable or disable mini badges
+- Separate visibility settings for Home and Library mini badges
+- Refresh cached HDR compatibility information
+
+Game detail badges and per-game overrides remain available when mini badges are disabled. All settings and overrides are saved locally.
+
+<p align="center">
+  <img src="assets/screenshots/Plugin_Settings_0418.jpg" width="700" alt="HDR Auto Pilot settings">
+</p>
+
+---
+
+## Data sources and caching
+
+### PCGamingWiki
+
+[PCGamingWiki](https://www.pcgamingwiki.com/) is the primary HDR compatibility source.
+
+HDR Auto Pilot resolves Steam AppIDs to matching PCGamingWiki pages and classifies games according to their HDR compatibility.
+
+If PCGamingWiki's direct AppID redirect fails, HDR Auto Pilot can fall back to Steam game metadata and PCGamingWiki's MediaWiki search API.
+
+The fallback search prefers exact title matches, followed by pages mentioning the Steam AppID and sufficiently similar titles. Title-based matches are not currently AppID-verified.
+
+For Non-Steam games, HDR Auto Pilot searches by title because these games have no public Steam AppID. Only exact matches after title normalization are accepted. Missing or ambiguous matches are marked as **No data**.
+
+### Steam HDR Curator
+
+[Steam HDR Curator](https://store.steampowered.com/curator/33286359/) is used as an additional source when PCGamingWiki reports:
+
+- No HDR
+- No data
+- Workaround
+
+Curator entries can identify native HDR support or known HDR workarounds.
+
+A result already identified as native HDR by PCGamingWiki is never downgraded.
+
+**Windows Auto HDR entries are intentionally not treated as native HDR support.**
+
+### Local cache and library preload
+
+Compatibility results are stored locally to avoid unnecessary repeated requests.
+
+HDR Auto Pilot preloads HDR compatibility information for the Steam game library in the background. Game launches can also read valid entries directly from the persistent local cache before the background preload reaches them, so launch decisions remain available without a live network request.
+
+A notification appears when HDR information is being downloaded.
+
+Newly added games are detected automatically and added to the background loading queue. Existing entries are not scanned again.
+
+Steam HDR Curator information is stored in a separate persistent cache and refreshed periodically.
+
+---
+
+## Known limitations
+
+- Reloading the plugin or restarting Steam while a game is running may require manually restoring HDR.
+- Delayed Steam operations or rapid manual HDR changes may occasionally result in an unexpected HDR state.
+
+---
+
+## Privacy
+
+HDR Auto Pilot:
+
+- Requires no account
+- Collects no personal information
+- Contains no analytics
+- Contains no telemetry
+
+Network access is used only to retrieve HDR compatibility metadata.
+
+---
+
+## Project structure
+
+Simplified overview:
+
+<pre>
+hdr-auto-pilot/
+├── assets/
+│   ├── icon.png
+│   └── screenshots/
+├── src/
+│   └── index.tsx
+├── main.py
+├── pcgw_helper.py
+├── plugin.json
+├── package.json
+└── README.md
+</pre>
+
+### Frontend
+
+The TypeScript/React frontend handles:
+
+- Game detail badges
+- Home and Library mini badges
+- Per-game overrides
+- Plugin settings
+- Controller navigation
+- Game launch detection
+- HDR switching
+- HDR state restore
+
+### Backend
+
+The Python backend handles:
+
+- Persistent settings
+- PCGamingWiki resolution
+- Compatibility caching
+- Steam HDR Curator caching
+- Source fallback logic
+
+### PCGamingWiki helper
+
+`pcgw_helper.py` performs isolated PCGamingWiki resolution in a sanitized Python environment.
 
 ---
 
@@ -110,250 +339,8 @@ For additional help, see the [official Decky Loader documentation](https://githu
 3. Open Decky Loader settings using the gear icon and enable **Developer mode**.
 4. Open the **Developer** section in Decky Loader.
 5. Next to **Install Plugin from ZIP File**, select **Browse**.
-6. Select the downloaded HDR Auto Pilot ZIP file and install it.
+6. Select the downloaded HDR Auto Pilot ZIP file without extracting it and install the plugin.
 7. Open HDR Auto Pilot from the Decky Loader plugin list.
-
-Do not extract the ZIP file manually.
-
----
-
-## HDR Info Badges
-
-| Status | Meaning | Auto Pilot default |
-| --- | --- | --- |
-| **HDR** | Native HDR support detected | HDR ON |
-| **No HDR** | No native HDR support detected | HDR OFF |
-| **Workaround** | HDR is available through a known workaround | HDR OFF |
-| **No data** | No reliable HDR information is available | HDR OFF |
-
-### Library Mini Badges
-
-HDR Auto Pilot displays the detected HDR state directly on Steam library capsules for installed and non-installed Steam games and Non-Steam shortcuts.
-
-<p align="center">
-  <img src="assets/screenshots/Library_MiniBadges.jpg" width="900" alt="HDR Auto Pilot mini badges in the Steam library">
-</p>
-
-### Home Mini Badges
-
-Compact HDR info badges are also displayed on the Steam Home screen.
-
-### Game Detail Badges
-
-HDR Auto Pilot also displays a larger HDR info badge on Steam game detail pages.
-
-For **installed games**, the badge is shown together with the per-game **Override** control:
-
-<table>
-<tr>
-<td width="50%"><strong>HDR</strong><br><img src="assets/screenshots/Game_Installed_HDR.jpg" alt="Installed game with HDR"></td>
-<td width="50%"><strong>No HDR</strong><br><img src="assets/screenshots/Game_Installed_NoHDR.jpg" alt="Installed game without HDR"></td>
-</tr>
-<tr>
-<td width="50%"><strong>Workaround</strong><br><img src="assets/screenshots/Game_Installed_Workaround.jpg" alt="Installed game with HDR workaround"></td>
-<td width="50%"><strong>No data</strong><br><img src="assets/screenshots/Game_Installed_NoData.jpg" alt="Installed game with no HDR data"></td>
-</tr>
-</table>
-
-For **non-installed games**, the same HDR states are shown without the Override control:
-
-<table>
-<tr>
-<td width="50%"><strong>HDR</strong><br><img src="assets/screenshots/Game_NotInstalled_HDR.jpg" alt="Non-installed game with HDR"></td>
-<td width="50%"><strong>No HDR</strong><br><img src="assets/screenshots/Game_NotInstalled_NoHDR.jpg" alt="Non-installed game without HDR"></td>
-</tr>
-<tr>
-<td width="50%"><strong>Workaround</strong><br><img src="assets/screenshots/Game_NotInstalled_Workaround.jpg" alt="Non-installed game with HDR workaround"></td>
-<td width="50%"><strong>No data</strong><br><img src="assets/screenshots/Game_NotInstalled_NoData.jpg" alt="Non-installed game with no HDR data"></td>
-</tr>
-</table>
-
-The detail badge also shows the source that supplied the compatibility information.
-
----
-
-## Automatic HDR switching
-
-Game launches use compatibility information that is already available in the local cache.
-
-<pre>
-Game launch
-        ↓
-Read cached HDR result
-        ↓
-Apply per-game Override
-        ↓
-Remember previous HDR state
-        ↓
-Set global HDR state
-        ↓
-Launch game
-        ↓
-Game exits
-        ↓
-Restore previous HDR state (if enabled)
-</pre>
-
-**The launch path never waits for a live network request.**
-
----
-
-## Per-game Override
-
-Installed games expose an **Override** switch next to the HDR badge.
-
-Override reverses HDR Auto Pilot's normal launch decision for that game.
-
-| Auto Pilot would | Override does |
-| --- | --- |
-| Enable HDR | Launch in SDR |
-| Disable HDR | Launch with HDR enabled |
-
-The displayed HDR badge continues to represent the detected compatibility data. Override changes launch behavior only.
-
-<p align="center">
-  <img src="assets/screenshots/Game_Installed_Workaround_Override.jpg" width="700" alt="Per-game HDR Override">
-</p>
-
-Override is useful for cases such as:
-
-- HDR mods
-- RenoDX profiles
-- community HDR patches
-- injectors
-- incomplete compatibility metadata
-- manually configured HDR workarounds
-
-For **Workaround** results, HDR remains disabled by default because HDR Auto Pilot cannot know whether the required modification is actually installed.
-
----
-
-## Plugin settings
-
-HDR Auto Pilot currently provides settings for:
-
-- enabling or disabling automatic HDR switching
-- restoring the previous HDR state after game exit
-- enabling or disabling mini badges
-- showing mini badges independently on the Game Mode Home screen and in the Library
-- refreshing cached HDR compatibility data
-
-The larger game-detail HDR badge and the per-game **Override** control are core plugin features and remain available independently of the mini-badge settings.
-
-Per-game Override selections and plugin settings are stored persistently.
-
-<p align="center">
-  <img src="assets/screenshots/Plugin_Settings_0418.jpg" width="700" alt="HDR Auto Pilot settings">
-</p>
-
----
-
-## Data sources and caching
-
-### PCGamingWiki
-
-[PCGamingWiki](https://www.pcgamingwiki.com/) is the primary HDR compatibility source.
-
-HDR Auto Pilot resolves Steam AppIDs to matching PCGamingWiki pages and normalizes the available HDR information into the plugin's user-facing states.
-
-If PCGamingWiki's direct AppID redirect fails, HDR Auto Pilot can fall back to Steam game metadata and PCGamingWiki's MediaWiki search API.
-
-Fallback search accepts an exact title match first, then a candidate page mentioning the Steam AppID, and finally a sufficiently similar title. Title-based matches are not currently AppID-verified.
-
-Non-Steam shortcuts have no public Steam AppID to validate against. Their lookup therefore accepts only an exact normalized title match, including Unicode titles; missing or ambiguous matches remain **No data** rather than attaching potentially unrelated compatibility information.
-
-### Steam HDR Curator
-
-[Steam HDR Curator](https://store.steampowered.com/curator/33286359/) is used as an additional source when PCGamingWiki reports:
-
-- No HDR
-- No data
-- Workaround
-
-Curator information can promote a result to native HDR support or a known HDR workaround.
-
-A result already identified as native HDR by PCGamingWiki is never downgraded.
-
-**Windows Auto HDR entries are intentionally not treated as native HDR support.**
-
-### Local cache and library preload
-
-Compatibility results are stored locally to avoid unnecessary repeated requests.
-
-HDR Auto Pilot preloads HDR compatibility information for the Steam game library in the background. Game launches can also read valid entries directly from the persistent local cache before the background preload reaches them, so launch decisions remain available without a live network request.
-
-Steam Game Mode shows a short notification when HDR data has to be loaded from the network.
-
-After the initial library snapshot, newly added Steam games are detected automatically. Only previously unknown AppIDs are added to the preload queue; existing library entries are not scanned again.
-
-Steam HDR Curator information is stored in a separate persistent cache and refreshed periodically.
-
----
-
-## Known limitations
-
-- Reloading the plugin or restarting Steam while a game is running may require manually restoring HDR.
-- Delayed Steam operations or rapid manual HDR changes may occasionally result in an unexpected HDR state.
-
----
-
-## Privacy
-
-HDR Auto Pilot:
-
-- requires no account
-- collects no personal information
-- contains no analytics
-- contains no telemetry
-
-Network access is used only to retrieve HDR compatibility metadata.
-
----
-
-## Project structure
-
-Simplified overview:
-
-<pre>
-hdr-auto-pilot/
-├── assets/
-│   ├── icon.png
-│   └── screenshots/
-├── src/
-│   └── index.tsx
-├── main.py
-├── pcgw_helper.py
-├── plugin.json
-├── package.json
-└── README.md
-</pre>
-
-### Frontend
-
-The TypeScript/React frontend handles:
-
-- game detail badges
-- Home and Library mini badges
-- Override control
-- plugin settings
-- controller navigation
-- game launch detection
-- HDR switching
-- previous-state restoration
-
-### Backend
-
-The Python backend handles:
-
-- persistent settings
-- PCGamingWiki resolution
-- compatibility caching
-- Steam HDR Curator caching
-- source fallback logic
-
-### PCGamingWiki helper
-
-`pcgw_helper.py` performs isolated PCGamingWiki resolution in a sanitized Python environment.
 
 ---
 
